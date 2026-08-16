@@ -1,0 +1,11 @@
+.venv/
+.python/
+__pycache__/
+*.pyc
+*.txt
+videos/
+credentials/
+.cache/
+request-nodriver/
+.claude
+.claude_session

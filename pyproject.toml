@@ -1,0 +1,17 @@
+[project]
+name = "qwen3-asr-local"
+version = "0.1.0"
+description = "Local Qwen3-ASR transcription with MLX-Audio on Apple Silicon"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "curl-cffi>=0.7",
+    "httpx[socks]",
+    "mlx-audio",
+    "mlx-vlm>=0.6.10",
+    "paddleocr[doc-parser]>=3.7.0",
+    "paddlepaddle>=3.3.1",
+    "yt-dlp",
+]
+
+[tool.uv]
+package = false
