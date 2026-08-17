@@ -14,9 +14,21 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
+
+# paddlex's doc_vlm predictor warns on every single inference call because min_pixels/
+# max_pixels are only implemented for its vllm-server backend, not mlx-vlm-server — this
+# project's locked backend choice. The params are harmlessly dropped either way; silence
+# the per-frame noise rather than the whole UserWarning category.
+warnings.filterwarnings(
+    "ignore",
+    message=r"'mlx-vlm-server' does not support `(?:min|max)_pixels`\.",
+    category=UserWarning,
+    module=r"paddlex\.inference\.models\.doc_vlm\.predictor",
+)
 
 DEFAULT_OCR_MODEL = "mlx-community/PaddleOCR-VL-1.5-bf16"
 DEFAULT_SERVER_PORT = 8642
