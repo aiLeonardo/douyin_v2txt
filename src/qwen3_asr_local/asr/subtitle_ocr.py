@@ -8,6 +8,7 @@ placement varies across videos (bottom bar vs. top text panel).
 """
 
 import contextlib
+import re
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,26 @@ SERVER_READY_TIMEOUT = 60.0
 # confirmed against videos/douyin7665982540570278245.mp4, where the caption text
 # recognized there matched the spoken audio verbatim.
 SUBTITLE_LABELS = {"text", "paragraph_title", "doc_title", "header", "figure_title"}
+
+# Dashcam/security-camera telemetry HUDs burned into some reposted footage (GPS coordinates,
+# device serial, REC timer, remaining storage) can land in the same on-screen band as a real
+# burned-in caption, and PaddleOCR-VL's layout model can even merge the two into a single
+# text block sharing one of SUBTITLE_LABELS — confirmed against
+# videos/douyin7674818807734619407.mp4, where a merged block "3.3 GB 现在我特别特别后悔"
+# (bbox pinned to the frame's left edge, x1=0, unlike genuine centered caption blocks in the
+# same video) patched real ASR text "全了没有？" into "3 GB". None of these patterns are
+# something a narrator would ever say out loud, so a block containing any of them is dropped
+# whole rather than partially reconciled — safer than trying to salvage the legitimate half.
+_DEVICE_METADATA_PATTERNS = [
+    re.compile(r"\d{1,3}\.\d{4,}\s+\d{1,3}\.\d{4,}"),  # GPS coordinate pair, e.g. "5.689890 30.780878"
+    re.compile(r"REC\s*\d{2}:\d{2}:\d{2}"),  # dashcam recorder timer, e.g. "REC 00:10:15"
+    re.compile(r"列号[:：]"),  # dashcam device serial number prefix
+    re.compile(r"\d+(?:\.\d+)?\s*[GMT]B\b"),  # storage size, e.g. "3.3 GB"
+]
+
+
+def _is_device_metadata_text(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _DEVICE_METADATA_PATTERNS)
 
 
 @dataclass
@@ -231,7 +252,7 @@ def _run_ocr_on_frames(
             for result in results:
                 for block in result["parsing_res_list"]:
                     text = block.content.strip()
-                    if block.label in SUBTITLE_LABELS and text:
+                    if block.label in SUBTITLE_LABELS and text and not _is_device_metadata_text(text):
                         blocks.append((block.label, text))
             frame_blocks.append((timestamp, blocks))
         return frame_blocks

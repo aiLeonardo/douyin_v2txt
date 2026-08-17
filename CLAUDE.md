@@ -169,6 +169,15 @@ Facts that aren't obvious from reading any single file in isolation:
   not `text`/`paragraph_title` as a static-screenshot-only assumption would suggest.
   Per-(label, text) persistence across consecutive frames is recorded as `frame_count` — the
   VLM path has no per-character confidence score, so this is the honest proxy instead.
+  Block label alone isn't sufficient to isolate real captions: on reposted dashcam/security-
+  camera footage, the source recorder's own on-screen telemetry (GPS coordinates, device
+  serial, REC timer, remaining storage) can land in the same screen band as the burned-in
+  caption and even get merged into one block sharing a subtitle-eligible label — confirmed
+  against `videos/douyin7674818807734619407.mp4`, where a merged block "3.3 GB 现在我特别特别
+  后悔" patched real ASR text into "3 GB". `_is_device_metadata_text()` drops any OCR block
+  whose text matches a GPS-coordinate pair, a `REC HH:MM:SS` timer, a `列号:` device-serial
+  prefix, or a storage size (`\d+(\.\d+)?\s*[GMT]B`) — a block is dropped whole rather than
+  partially reconciled, since these patterns are never something a narrator would say aloud.
 - **TXT is the only transcription artifact by design**, not an oversight — don't add JSON/SRT
   output to `transcribe.py`.
 - `douyin/list_user_videos.py`'s `iter_user_videos()` pages a Douyin creator's videos via the
