@@ -25,9 +25,10 @@ DEFAULT_MODEL = "mlx-community/Qwen3-ASR-1.7B-bf16"
 # an already-known transcript, it returns a precise start/end timestamp per character/word.
 # Used to replace fuse_asr_with_ocr()'s time-proportional anchor estimate — which drifts on
 # long segments since speech isn't uttered at a constant characters-per-second rate — with a
-# real measured position. No BF16 build exists upstream for this aligner (unlike the ASR
-# model), so this is the only quantization on offer, not a quality trade-off made here.
-DEFAULT_ALIGNER_MODEL = "mlx-community/Qwen3-ForcedAligner-0.6B-8bit"
+# real measured position. BF16 (not 8-bit), same quality-first choice as DEFAULT_MODEL above.
+# 0.6B is the only parameter size Qwen has released for this aligner (unlike the ASR model,
+# which ships 0.6B/1.7B/etc.) — there's no larger upstream variant to move up to.
+DEFAULT_ALIGNER_MODEL = "mlx-community/Qwen3-ForcedAligner-0.6B-bf16"
 VIDEO_EXTENSIONS = {".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 DEFAULT_CACHE_DIR = PROJECT_DIR / ".cache"
 ALIGNER_SAMPLE_RATE = 16000
