@@ -7,8 +7,7 @@
 - `download_douyin.py` downloads a Douyin video with `yt-dlp`; it checks platform captions before downloading media.
 - `fetch_transcript.py` orchestrates all four: given a URL list file, each line is first expanded via `expand_user_homepage()` — a creator homepage URL (`douyin.com/user/<sec_uid>`) resolves to its video URLs through `list_douyin_user_videos.iter_user_videos()` (capped by `--user-videos-limit`, default 10), while a video URL passes through unchanged. Each resulting video URL then downloads only the subtitle track and converts it to text when a platform subtitle exists, and falls back to downloading the video and calling `transcribe.transcribe_source()` (OCR-fused by default) only when no subtitle exists. It imports from all four scripts rather than duplicating their logic; keep it that way when any of their internals change.
 - `list_douyin_user_videos.py` lists a Douyin creator's videos (id, title, and `--output` writes a URL file consumable by `fetch_transcript.py`) via the pure-HTTP `aweme/v1/web/aweme/post/` API — no browser at runtime. It relies on an empirically verified quirk: the `a_bogus`/`x-secsdk-web-signature` signing params are only enforced when present-but-invalid, so omitting them entirely falls back to cookie-only validation (mirrors yt-dlp's own `DouyinIE`, which calls the unsigned detail endpoint). Ground-truth capture that established this lives in `request-nodriver/douyin_user_probe7.json`. The list endpoint mixes videos with photo-gallery posts ("图集", identified by a non-empty `images` field); galleries have no playable video and are filtered out in `iter_user_videos()` — feeding one to the detail/download endpoints returns `aweme_detail: null` (`filter_reason: images_base`), which yt-dlp's `DouyinIE` surfaces as a misleading "Fresh cookies are needed" error.
-- `videos/` holds downloaded MP4 files, transcription sidecars, and the index. Name video files `douyin<videoID>.mp4` using only English letters and digits.
-- `video_index.py` maintains `videos/index.json` (data source) and regenerates `videos/index.md` (rendered view) from it. `fetch_transcript.py` calls `video_index.upsert_entry()` after every successful subtitle or ASR completion; nothing else writes these files. **`index.md` is generated — never hand-edit it**, edit `index.json` (or call `upsert_entry`) instead, since the next successful transcription overwrites `index.md` wholesale.
+- `videos/` holds downloaded MP4 files and transcription sidecars. Name video files `douyin<videoID>.mp4` using only English letters and digits.
 - `.specs/` contains repository plans and specification documents; add new planning/design documents there rather than at the repository root.
 - `credentials/` is the local credential location (`credentials/douyin_cookie.json`, Cookie-Editor export format). Never commit cookies or account data.
 - `pyproject.toml` and `uv.lock` define the locked Python environment. The project-local `.cache/uv/` is an ignored uv cache.
@@ -25,7 +24,7 @@ UV_CACHE_DIR=.cache/uv uv run fetch_transcript.py urls.txt
 UV_CACHE_DIR=.cache/uv uv run list_douyin_user_videos.py 'https://www.douyin.com/user/<sec_uid>' --limit 10 --output urls.txt
 ```
 
-Check lightweight script behavior with `uv run transcribe.py --help` and `python3 -m py_compile transcribe.py download_douyin.py fetch_transcript.py list_douyin_user_videos.py video_index.py subtitle_ocr.py`. Media validation can use `ffprobe`.
+Check lightweight script behavior with `uv run transcribe.py --help` and `python3 -m py_compile transcribe.py download_douyin.py fetch_transcript.py list_douyin_user_videos.py subtitle_ocr.py`. Media validation can use `ffprobe`.
 
 ## Coding Style & Naming Conventions
 
@@ -33,7 +32,7 @@ Target Python 3.10+ and use four-space indentation, type hints for public helper
 
 ## Testing Guidelines
 
-There is currently no automated test suite. For changes, run syntax compilation and the relevant `--help` command. Exercise a small local media file when changing transcription or download behavior; confirm the expected same-stem output — `videos/index.md`/`index.json` update themselves via `video_index.py`, don't hand-edit them.
+There is currently no automated test suite. For changes, run syntax compilation and the relevant `--help` command. Exercise a small local media file when changing transcription or download behavior; confirm the expected same-stem `.txt` output.
 
 For burned-in subtitle OCR on this Apple Silicon host, use `PaddleOCR-VL-1.5` alone (single engine) with the MLX-VLM BF16 backend (`mlx-vlm-server`) by default; native PaddlePaddle is a compatibility fallback, not the performance default. A same-image, warm 30-run benchmark measured 1.604 seconds per image with MLX-VLM versus 8.065 seconds with native PaddlePaddle (about 5.03x faster) — keep model precision and the benchmark input identical when repeating this comparison. A separate PP-OCRv6-medium-as-fast-path-with-PaddleOCR-VL-escalation design was evaluated and rejected: on real dense-text frames PP-OCRv6 took ~16s/frame (per-line detection+recognition scales with text-region count) versus PaddleOCR-VL's ~2.6s/frame (warm) via mlx-vlm-server — don't reintroduce PP-OCRv6 into this pipeline without new data overturning that.
 

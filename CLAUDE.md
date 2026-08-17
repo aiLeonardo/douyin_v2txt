@@ -58,11 +58,6 @@ Facts that aren't obvious from reading any single file in isolation:
   locking `mlx-vlm`/`paddleocr`/`paddlepaddle` for it.
 - **TXT is the only transcription artifact by design**, not an oversight — don't add
   JSON/SRT output to `transcribe.py`.
-- **`videos/index.md` is generated, not hand-maintained.** `video_index.py` holds
-  `videos/index.json` as the data source and rewrites `index.md` from it wholesale on every
-  successful `fetch_transcript.py` completion (`video_index.upsert_entry()`). Edit
-  `index.json` (or call `upsert_entry`), never patch `index.md` text directly — it will be
-  clobbered on the next run.
 
 Scope boundary: this repo turns Douyin videos into text for downstream consumption (e.g.
 information extraction). It does not edit or assemble video — `.specs/kinocut-notes.md`

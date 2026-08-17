@@ -28,7 +28,6 @@ import yt_dlp
 import list_douyin_user_videos
 import subtitle_ocr
 import transcribe
-import video_index
 from download_douyin import (
     DEFAULT_COOKIE_FILE,
     DEFAULT_OUTPUT_DIR,
@@ -198,16 +197,6 @@ def process_url(
                 raise RuntimeError(f"[{video_id}] 字幕下载声明成功，但未找到字幕文件")
             destination.write_text(subtitle_to_text(subtitle_file), encoding="utf-8")
             subtitle_file.unlink(missing_ok=True)
-            video_index.upsert_entry(output_dir, {
-                "id": video_id,
-                "title": info.get("title"),
-                "published_at": video_index.published_at_from_info(info),
-                "mp4": None,
-                "txt": destination.name,
-                "duration_seconds": info.get("duration"),
-                "size_bytes": None,
-                "source": "subtitle",
-            })
             print(f"  完成 → {destination}（来源：平台字幕）")
             return True
 
@@ -235,16 +224,6 @@ def process_url(
         )
         transcribe.apply_replacements(record, replacements)
         transcribe.write_output(record, video_file.with_suffix(""))
-        video_index.upsert_entry(output_dir, {
-            "id": video_id,
-            "title": info.get("title"),
-            "published_at": video_index.published_at_from_info(info),
-            "mp4": video_file.name,
-            "txt": destination.name,
-            "duration_seconds": info.get("duration"),
-            "size_bytes": video_file.stat().st_size,
-            "source": "asr",
-        })
         print(f"  完成 → {destination}（来源：Qwen3-ASR）")
         return True
 

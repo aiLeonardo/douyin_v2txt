@@ -10,6 +10,7 @@ dependencies = [
     "mlx-vlm>=0.6.10",
     "paddleocr[doc-parser]>=3.7.0",
     "paddlepaddle>=3.3.1",
+    "pymysql>=1.2.0",
     "yt-dlp",
 ]
 

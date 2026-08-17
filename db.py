@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""MySQL storage for the blogger-watchlist monitor: who to watch + per-video pipeline state.
+
+Two tables in the `video_digest` database (dedicated to this project — kept separate from
+other projects' databases on the same local MySQL instance, e.g. `movie_crawl`). `bloggers` is
+the watchlist (one row per followed account being monitored). `videos` tracks each discovered
+video through the pipeline via `status`: `discovered` (seen in the API listing, not yet
+downloaded/transcribed) -> `transcribed` (transcript .txt exists, from
+transcribe.transcribe_source() or a platform subtitle) -> `summarized` (LLM summary stored).
+`error` can happen from either transition and carries the failure in `error`; a video is not
+retried automatically once errored.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+import pymysql
+import pymysql.cursors
+
+DEFAULT_DB_CONFIG: dict[str, Any] = {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "user": "root",
+    "password": "rootpass",
+    "database": "video_digest",
+    "charset": "utf8mb4",
+}
+
+SCHEMA_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS bloggers (
+        sec_uid VARCHAR(191) PRIMARY KEY,
+        nickname VARCHAR(255) NOT NULL,
+        unique_id VARCHAR(191),
+        category VARCHAR(64) NOT NULL,
+        added_at DATETIME NOT NULL,
+        last_scanned_at DATETIME
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS videos (
+        aweme_id VARCHAR(64) PRIMARY KEY,
+        sec_uid VARCHAR(191) NOT NULL,
+        nickname VARCHAR(255),
+        title TEXT,
+        published_at VARCHAR(32),
+        video_url VARCHAR(255) NOT NULL,
+        txt_path VARCHAR(500),
+        transcript_source VARCHAR(32),
+        summary MEDIUMTEXT,
+        summary_path VARCHAR(500),
+        status VARCHAR(32) NOT NULL DEFAULT 'discovered',
+        error TEXT,
+        discovered_at DATETIME NOT NULL,
+        transcribed_at DATETIME,
+        summarized_at DATETIME,
+        INDEX idx_videos_sec_uid (sec_uid),
+        INDEX idx_videos_status (status),
+        CONSTRAINT fk_videos_sec_uid FOREIGN KEY (sec_uid) REFERENCES bloggers(sec_uid)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
+]
+
+
+def _ensure_column(cur, table: str, column: str, ddl: str) -> None:
+    # MySQL (unlike MariaDB) has no `ADD COLUMN IF NOT EXISTS`, so check first — used for
+    # columns added after some deployments already had the table without them.
+    cur.execute(
+        """
+        SELECT COUNT(*) AS c FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s
+        """,
+        (table, column),
+    )
+    if cur.fetchone()["c"] == 0:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
+def _ensure_schema_migrations(cur) -> None:
+    _ensure_column(cur, "videos", "nickname", "nickname VARCHAR(255) AFTER sec_uid")
+    _ensure_column(cur, "videos", "summary_path", "summary_path VARCHAR(500) AFTER summary")
+    cur.execute("UPDATE videos v JOIN bloggers b ON v.sec_uid = b.sec_uid SET v.nickname = b.nickname WHERE v.nickname IS NULL")
+
+
+def now_dt() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def connect(**overrides: Any) -> pymysql.connections.Connection:
+    config = {**DEFAULT_DB_CONFIG, **overrides}
+    conn = pymysql.connect(cursorclass=pymysql.cursors.DictCursor, autocommit=False, **config)
+    with conn.cursor() as cur:
+        for statement in SCHEMA_STATEMENTS:
+            cur.execute(statement)
+        _ensure_schema_migrations(cur)
+    conn.commit()
+    return conn
+
+
+def upsert_blogger(conn, *, sec_uid: str, nickname: str, unique_id: str | None, category: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO bloggers (sec_uid, nickname, unique_id, category, added_at)
+            VALUES (%s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE nickname=VALUES(nickname), unique_id=VALUES(unique_id), category=VALUES(category)
+            """,
+            (sec_uid, nickname, unique_id, category, now_dt()),
+        )
+    conn.commit()
+
+
+def list_bloggers(conn) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM bloggers ORDER BY category, nickname")
+        return cur.fetchall()
+
+
+def mark_scanned(conn, sec_uid: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute("UPDATE bloggers SET last_scanned_at=%s WHERE sec_uid=%s", (now_dt(), sec_uid))
+    conn.commit()
+
+
+def video_known(conn, aweme_id: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM videos WHERE aweme_id=%s", (aweme_id,))
+        return cur.fetchone() is not None
+
+
+def insert_discovered_video(conn, *, aweme_id: str, sec_uid: str, nickname: str, title: str | None, published_at: str | None, video_url: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT IGNORE INTO videos (aweme_id, sec_uid, nickname, title, published_at, video_url, status, discovered_at)
+            VALUES (%s, %s, %s, %s, %s, %s, 'discovered', %s)
+            """,
+            (aweme_id, sec_uid, nickname, title, published_at, video_url, now_dt()),
+        )
+    conn.commit()
+
+
+def videos_by_status(conn, status: str) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM videos WHERE status=%s ORDER BY discovered_at", (status,))
+        return cur.fetchall()
+
+
+def mark_transcribed(conn, aweme_id: str, *, txt_path: str, transcript_source: str | None) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE videos SET status='transcribed', txt_path=%s, transcript_source=%s, transcribed_at=%s WHERE aweme_id=%s",
+            (txt_path, transcript_source, now_dt(), aweme_id),
+        )
+    conn.commit()
+
+
+def mark_summarized(conn, aweme_id: str, *, summary: str, summary_path: str | None = None) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE videos SET status='summarized', summary=%s, summary_path=%s, summarized_at=%s WHERE aweme_id=%s",
+            (summary, summary_path, now_dt(), aweme_id),
+        )
+    conn.commit()
+
+
+def mark_error(conn, aweme_id: str, *, error: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute("UPDATE videos SET status='error', error=%s WHERE aweme_id=%s", (error, aweme_id))
+    conn.commit()

@@ -242,8 +242,7 @@ qwen3-asr-local/
 ├── subtitle_ocr.py                # 画面烧录字幕 OCR：抽帧/变化检测/PaddleOCR-VL/片段合并
 ├── fetch_transcript.py            # 下载 + 转写编排：批量 URL → 同名 .txt
 ├── list_douyin_user_videos.py     # 纯 HTTP 列出博主主页视频（无需浏览器/签名）
-├── video_index.py                 # 维护 videos/index.json，并据此重新生成 videos/index.md
-└── videos/                        # 示例或待转写的媒体文件 + index.json/index.md
+└── videos/                        # 示例或待转写的媒体文件
 ```
 
 - `pyproject.toml` 声明 `mlx-audio`（ASR）、`mlx-vlm`/`paddleocr`/`paddlepaddle`（画面字幕 OCR，见 `.specs/PLAN.md` 与 `subtitle_ocr.py`）、`curl-cffi`（纯 HTTP 模拟浏览器指纹）、`httpx[socks]`（SOCKS 代理支持）、`yt-dlp`（下载）及 Python 版本范围。
@@ -252,8 +251,7 @@ qwen3-asr-local/
 - `transcribe.py` 默认使用 `mlx-community/Qwen3-ASR-1.7B-bf16`，支持目录批量转写、视频音频提取、术语提示与精确替换；对视频输入默认自动叠加 `subtitle_ocr.py` 的画面字幕校正（`--no-ocr` 关闭）。
 - `subtitle_ocr.py` 抽取候选帧、调用 PaddleOCR-VL-1.5（`mlx-vlm-server` 后端）并把逐帧识别结果合并为带时间范围的字幕片段；被 `transcribe.py` 的 `transcribe_source()` 调用，也可独立导入复用。
 - `list_douyin_user_videos.py` 纯 HTTP 列出博主主页视频，无需浏览器或签名算法，同样读取 `credentials/douyin_cookie.json`。
-- `fetch_transcript.py` 复用以上三个脚本的函数，批量编排"博主主页/视频链接 → 有字幕直接用 → 无字幕转 ASR"的完整流程；每成功转写一条就调用 `video_index.upsert_entry()` 更新索引。
-- `video_index.py` 维护 `videos/index.json`（数据源）并据此整体重新生成 `videos/index.md`（渲染视图）。**`index.md` 是生成产物，不要手工编辑**——下一次转写成功会整体覆盖；需要改历史记录时改 `index.json`。
+- `fetch_transcript.py` 复用以上三个脚本的函数，批量编排"博主主页/视频链接 → 有字幕直接用 → 无字幕转 ASR"的完整流程。
 - `videos/` 可直接作为批量输入目录。
 
 ## 本地源码参考
