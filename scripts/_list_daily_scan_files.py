@@ -3,15 +3,10 @@
 
 Internal helper for scripts/reset_daily_scan.sh — not meant to be run standalone. Reads from
 video_digest.videos before the caller truncates it, so the shell script knows exactly which
-files under videos/ belong to this pipeline (vs. the user's own unrelated fetch_transcript.py
-history) and are safe to move to .trash/.
+files under videos/ belong to this pipeline and are safe to move to .trash/.
 """
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import db  # noqa: E402
+from qwen3_asr_local.watchlist import db
 
 conn = db.connect()
 with conn.cursor() as cur:

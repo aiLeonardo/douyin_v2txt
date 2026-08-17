@@ -2437,7 +2437,7 @@ wheels = [
 [[package]]
 name = "qwen3-asr-local"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "curl-cffi" },
     { name = "httpx", extra = ["socks"] },
@@ -2446,6 +2446,7 @@ dependencies = [
     { name = "paddleocr", extra = ["doc-parser"] },
     { name = "paddlepaddle" },
     { name = "pymysql" },
+    { name = "pyyaml" },
     { name = "yt-dlp" },
 ]
 
@@ -2458,6 +2459,7 @@ requires-dist = [
     { name = "paddleocr", extras = ["doc-parser"], specifier = ">=3.7.0" },
     { name = "paddlepaddle", specifier = ">=3.3.1" },
     { name = "pymysql", specifier = ">=1.2.0" },
+    { name = "pyyaml" },
     { name = "yt-dlp" },
 ]
 

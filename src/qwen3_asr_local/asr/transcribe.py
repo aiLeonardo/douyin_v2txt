@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Batch transcribe local audio and video with Qwen3-ASR via MLX-Audio."""
+"""Transcribe local audio/video with Qwen3-ASR via MLX-Audio, with burned-in subtitle OCR
+correction layered on top for video sources. load_asr_model()/transcribe_source() are called
+by fetch_transcript.process_url() and daily_scan.py; not a standalone CLI.
+"""
 
-import argparse
 import difflib
 import json
 import shutil
@@ -13,15 +15,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-import subtitle_ocr
+from . import subtitle_ocr
+from ..config import PROJECT_DIR
 
 DEFAULT_MODEL = "mlx-community/Qwen3-ASR-1.7B-bf16"
-MEDIA_EXTENSIONS = {
-    ".aac", ".aiff", ".flac", ".m4a", ".mkv", ".mov", ".mp3", ".mp4",
-    ".mpeg", ".mpg", ".oga", ".ogg", ".opus", ".wav", ".webm", ".wma",
-}
 VIDEO_EXTENSIONS = {".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
-DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / ".cache"
+DEFAULT_CACHE_DIR = PROJECT_DIR / ".cache"
 
 # An OCR segment must place at least this many characters in one contiguous run inside
 # the ASR text before it's trusted as "the same content, possibly misheard" rather than
@@ -68,22 +67,6 @@ def write_output(record: dict[str, Any], stem: Path) -> Path:
     return destination
 
 
-def find_inputs(input_path: Path, recursive: bool) -> list[Path]:
-    if input_path.is_file():
-        return [input_path]
-    if not input_path.is_dir():
-        raise ValueError(f"Input not found: {input_path}")
-    paths = input_path.rglob("*") if recursive else input_path.glob("*")
-    return sorted(path for path in paths if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS)
-
-
-def output_stem(source: Path, input_path: Path, output_dir: Path | None) -> Path:
-    if output_dir is None:
-        return source.with_suffix("")
-    relative = source.name if input_path.is_file() else source.relative_to(input_path)
-    return (output_dir / relative).with_suffix("")
-
-
 @contextmanager
 def audio_input(source: Path) -> Iterator[Path]:
     """Yield an audio file MLX-Audio can decode, extracting video audio if needed."""
@@ -126,68 +109,6 @@ def audio_input(source: Path) -> Iterator[Path]:
         raise RuntimeError(f"ffmpeg could not extract audio from {source}") from error
     finally:
         audio_path.unlink(missing_ok=True)
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="Audio/video file, or a directory of media files")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"MLX model repository or local path (default: {DEFAULT_MODEL})")
-    parser.add_argument("--language", default=None, help="Language hint; leave unset for automatic detection")
-    parser.add_argument(
-        "--replace",
-        dest="replacements",
-        action="append",
-        metavar="FROM=TO",
-        help="Apply an exact transcription replacement; may be repeated",
-    )
-    parser.add_argument("--output-dir", type=Path, help="Directory for outputs (preserves input subdirectories)")
-    parser.add_argument("--recursive", action="store_true", help="Search subdirectories when input is a directory")
-    parser.add_argument("--overwrite", action="store_true", help="Replace existing output files")
-    parser.add_argument("--chunk-duration", type=float, default=1200.0, help="Maximum audio seconds processed per segment (default: 1200)")
-    parser.add_argument("--verbose", action="store_true", help="Show MLX-Audio chunk progress")
-    parser.add_argument(
-        "--no-ocr", dest="ocr", action="store_false",
-        help="Disable burned-in subtitle OCR correction for video sources (enabled by default)",
-    )
-    parser.add_argument(
-        "--ocr-frame-interval", type=float, default=subtitle_ocr.DEFAULT_FRAME_INTERVAL,
-        help=f"Seconds between sampled OCR frames (default: {subtitle_ocr.DEFAULT_FRAME_INTERVAL})",
-    )
-    parser.add_argument(
-        "--ocr-diff-threshold", type=float, default=subtitle_ocr.DEFAULT_DIFF_THRESHOLD,
-        help=f"Mean grayscale change (0-255) required to sample a new OCR frame (default: {subtitle_ocr.DEFAULT_DIFF_THRESHOLD})",
-    )
-    parser.add_argument(
-        "--ocr-server-port", type=int, default=subtitle_ocr.DEFAULT_SERVER_PORT,
-        help=f"Port for the local mlx-vlm-server used for OCR (default: {subtitle_ocr.DEFAULT_SERVER_PORT})",
-    )
-    parser.add_argument(
-        "--ocr-model", default=subtitle_ocr.DEFAULT_OCR_MODEL,
-        help=f"PaddleOCR-VL MLX model repository (default: {subtitle_ocr.DEFAULT_OCR_MODEL})",
-    )
-    parser.add_argument(
-        "--diagnostics", action="store_true",
-        help="Write per-segment ASR/OCR fusion traces to .cache/diagnostics/ (not a final artifact)",
-    )
-    parser.set_defaults(ocr=True)
-    args = parser.parse_args()
-    if args.chunk_duration <= 0:
-        parser.error("--chunk-duration must be greater than zero")
-    args.replacements = parse_replacements(parser, args.replacements)
-    return args
-
-
-def parse_replacements(parser: argparse.ArgumentParser, values: list[str] | None) -> list[tuple[str, str]]:
-    """Validate exact text replacement rules supplied on the command line."""
-    replacements = []
-    for value in values or []:
-        if "=" not in value:
-            parser.error("--replace must use the form FROM=TO")
-        source, target = value.split("=", 1)
-        if not source:
-            parser.error("--replace source text cannot be empty")
-        replacements.append((source, target))
-    return replacements
 
 
 def apply_replacements(record: dict[str, Any], replacements: list[tuple[str, str]]) -> None:
@@ -443,63 +364,3 @@ def transcribe_source(
                 write_diagnostics(diagnostics_dir, source, diagnostics)
 
     return record
-
-
-def main() -> int:
-    args = parse_args()
-    input_path = args.input.expanduser().resolve()
-    try:
-        sources = find_inputs(input_path, args.recursive)
-    except ValueError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 2
-    if not sources:
-        print("No supported audio or video files found.", file=sys.stderr)
-        return 2
-
-    pending = []
-    for source in sources:
-        stem = output_stem(source, input_path, args.output_dir)
-        destination = stem.with_suffix(".txt")
-        if not args.overwrite and destination.exists():
-            print(f"Skipping {source.name}: output already exists (use --overwrite).")
-            continue
-        pending.append((source, stem))
-    if not pending:
-        print("Nothing to transcribe.")
-        return 0
-
-    print(f"Loading {args.model} with MLX/Metal…")
-    model = load_asr_model(args.model)
-    diagnostics_dir = DEFAULT_CACHE_DIR / "diagnostics" if args.diagnostics else None
-    total = len(pending)
-    for index, (source, stem) in enumerate(pending, start=1):
-        stem.parent.mkdir(parents=True, exist_ok=True)
-        print(f"[{index}/{total}] Transcribing {source}")
-        try:
-            record = transcribe_source(
-                model,
-                source,
-                model_name=args.model,
-                language=args.language,
-                chunk_duration=args.chunk_duration,
-                system_prompt=None,
-                verbose=args.verbose,
-                ocr=args.ocr,
-                ocr_frame_interval=args.ocr_frame_interval,
-                ocr_diff_threshold=args.ocr_diff_threshold,
-                ocr_server_port=args.ocr_server_port,
-                ocr_model=args.ocr_model,
-                diagnostics_dir=diagnostics_dir,
-            )
-        except RuntimeError as error:
-            print(f"error: {error}", file=sys.stderr)
-            return 1
-        apply_replacements(record, args.replacements)
-        written = write_output(record, stem)
-        print(f"  Done in {record['elapsed_seconds']:.1f}s → {written}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

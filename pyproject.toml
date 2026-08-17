@@ -11,8 +11,19 @@ dependencies = [
     "paddleocr[doc-parser]>=3.7.0",
     "paddlepaddle>=3.3.1",
     "pymysql>=1.2.0",
+    "pyyaml",
     "yt-dlp",
 ]
 
+[project.scripts]
+qwen3-asr = "qwen3_asr_local.watchlist.daily_scan:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qwen3_asr_local"]
+
 [tool.uv]
-package = false
+package = true

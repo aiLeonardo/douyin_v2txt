@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """Truncate video_digest.videos and .bloggers. Internal helper for scripts/reset_daily_scan.sh —
-not meant to be run standalone. Re-seed the watchlist afterward with seed_bloggers.py.
+not meant to be run standalone. The watchlist re-seeds itself automatically on the next
+`qwen3-asr` run (its own first stage), no separate step needed.
 """
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import db  # noqa: E402
+from qwen3_asr_local.watchlist import db
 
 conn = db.connect()
 with conn.cursor() as cur:

@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """Download a Douyin video, saving available subtitles before the media file.
 
-Usage:
-    uv run download_douyin.py 'https://v.douyin.com/1ZPu8brrlJw/'
-
-Cookies are kept in the project-local ``credentials/douyin_cookie.json``. Export
-browser cookies in Cookie-Editor JSON format when Douyin requires login or
-verification.
+Called by fetch_transcript.process_url() (video path, when no platform subtitle exists) and
+by daily_scan.py's pipeline; not a standalone CLI. Cookies are kept in the project-local
+``credentials/douyin_cookie.json`` (Cookie-Editor JSON export format).
 """
 
 from __future__ import annotations
 
-import argparse
 import json
-import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,11 +16,6 @@ from typing import Any, Iterator
 
 import yt_dlp
 
-
-PROJECT_DIR = Path(__file__).resolve().parent
-DEFAULT_OUTPUT_DIR = PROJECT_DIR / "videos"
-DEFAULT_CREDENTIALS_DIR = PROJECT_DIR / "credentials"
-DEFAULT_COOKIE_FILE = DEFAULT_CREDENTIALS_DIR / "douyin_cookie.json"
 COOKIE_HEADER = "# Netscape HTTP Cookie File\n# This file is local-only. Do not commit it.\n"
 OUTPUT_TEMPLATE = "douyin%(id)s.%(ext)s"
 
@@ -125,26 +115,3 @@ def download(url: str, cookie_json: Path, output_dir: Path) -> int:
 
         with yt_dlp.YoutubeDL(video_options(cookie_file, output_dir)) as ydl:
             return ydl.download([url])
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("url", help="抖音分享短链或视频页链接")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="视频和字幕保存目录")
-    parser.add_argument("--cookies", type=Path, default=DEFAULT_COOKIE_FILE, help="本地 Cookie-Editor JSON 文件")
-    return parser.parse_args()
-
-
-def main() -> int:
-    args = parse_args()
-    cookie_file = ensure_cookie_file(args.cookies.expanduser().resolve())
-    try:
-        return download(args.url, cookie_file, args.output_dir.expanduser().resolve())
-    except yt_dlp.utils.DownloadError as error:
-        print(f"下载失败：{error}", file=sys.stderr)
-        print(f"如遇抖音验证，请将 Cookie-Editor 导出的 JSON 保存到：{cookie_file}", file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

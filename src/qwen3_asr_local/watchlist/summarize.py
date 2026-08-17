@@ -8,22 +8,20 @@ machine, not network egress to a third-party site.
 
 from __future__ import annotations
 
-import httpx
+from pathlib import Path
 
-DEFAULT_BASE_URL = "http://127.0.0.1:8000"
-DEFAULT_API_KEY = "mwLgXiw"
+import httpx
+import yaml
+
+from ..config import LLM_API_KEY as DEFAULT_API_KEY
+from ..config import LLM_BASE_URL as DEFAULT_BASE_URL
+from ..config import PROJECT_DIR
+
 # Skip models that aren't general-purpose chat/instruct models (e.g. this project's own
 # ASR/OCR models served from the same oMLX instance) when auto-picking a default.
 NON_CHAT_MODEL_HINTS = ("asr", "ocr")
 
-CATEGORY_FOCUS = {
-    "财经股市投资": "提炼具体的观点、标的/板块、点位或数据、操作建议与风险提示；如实转述原话立场，不做你自己的投资建议背书。",
-    "AI科技工具": "提炼涉及的工具/模型名称、核心功能、使用方法或操作步骤、适用场景。",
-    "时政新闻评论": "提炼涉及的关键事实（时间、地点、事件）与核心观点/立场，只转述视频内容，不夹带你自己的立场判断。",
-    "营销创业": "提炼具体的方法论、案例、数据结果与可复用的执行步骤。",
-    "医疗健康科普": "提炼医学知识点、适用人群/症状、注意事项；结尾保留“仅供参考，具体请遵医嘱”提示。",
-}
-DEFAULT_FOCUS = "提炼视频的核心信息与关键结论。"
+DEFAULT_CATEGORY_FOCUS_FILE = PROJECT_DIR / "config" / "category_focus.yaml"
 
 SYSTEM_PROMPT = (
     "你是一个中文短视频内容提炼助手。输入是一段抖音视频的转写文本（可能带语音识别噪音或口语化表达），"
@@ -45,17 +43,23 @@ def pick_default_model(base_url: str, api_key: str, *, timeout: float = 10.0) ->
     return models[0]["id"]
 
 
+def load_category_focus(path: Path) -> dict[str, str]:
+    """Load the category -> summarization-focus map (must include a "default" key)."""
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
 def summarize_transcript(
     text: str,
     *,
     nickname: str,
     category: str,
     model: str,
+    category_focus: dict[str, str],
     base_url: str = DEFAULT_BASE_URL,
     api_key: str = DEFAULT_API_KEY,
     timeout: float = 120.0,
 ) -> str:
-    focus = CATEGORY_FOCUS.get(category, DEFAULT_FOCUS)
+    focus = category_focus.get(category) or category_focus["default"]
     user_prompt = (
         f"博主：{nickname}（分类：{category}）\n"
         f"提炼要求：{focus}\n"

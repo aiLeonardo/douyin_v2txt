@@ -9,23 +9,34 @@ downloaded/transcribed) -> `transcribed` (transcript .txt exists, from
 transcribe.transcribe_source() or a platform subtitle) -> `summarized` (LLM summary stored).
 `error` can happen from either transition and carries the failure in `error`; a video is not
 retried automatically once errored.
+
+`pushed_at` is a second, orthogonal piece of state on top of `status='summarized'`: NULL means
+the digest containing this video was never confirmed delivered to WeChat (either not attempted
+yet, or the last attempt failed — gowechat_bot down, session expired, etc.); a timestamp means
+it was. `videos_summarized_since()` is deliberately not gated on any particular run having
+produced the summary or on push status — a video summarized earlier this week but never
+successfully pushed is still returned today, as long as it's within the `since` window — so
+daily_scan.py can both rebuild the week's full digest file and retry a failed push
+automatically on the next run instead of silently losing it.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pymysql
 import pymysql.cursors
 
+from ..config import MYSQL_CHARSET, MYSQL_DATABASE, MYSQL_HOST, MYSQL_PASSWORD, MYSQL_PORT, MYSQL_USER
+
 DEFAULT_DB_CONFIG: dict[str, Any] = {
-    "host": "127.0.0.1",
-    "port": 3306,
-    "user": "root",
-    "password": "rootpass",
-    "database": "video_digest",
-    "charset": "utf8mb4",
+    "host": MYSQL_HOST,
+    "port": MYSQL_PORT,
+    "user": MYSQL_USER,
+    "password": MYSQL_PASSWORD,
+    "database": MYSQL_DATABASE,
+    "charset": MYSQL_CHARSET,
 }
 
 SCHEMA_STATEMENTS = [
@@ -56,6 +67,7 @@ SCHEMA_STATEMENTS = [
         discovered_at DATETIME NOT NULL,
         transcribed_at DATETIME,
         summarized_at DATETIME,
+        pushed_at DATETIME,
         INDEX idx_videos_sec_uid (sec_uid),
         INDEX idx_videos_status (status),
         CONSTRAINT fk_videos_sec_uid FOREIGN KEY (sec_uid) REFERENCES bloggers(sec_uid)
@@ -81,11 +93,20 @@ def _ensure_column(cur, table: str, column: str, ddl: str) -> None:
 def _ensure_schema_migrations(cur) -> None:
     _ensure_column(cur, "videos", "nickname", "nickname VARCHAR(255) AFTER sec_uid")
     _ensure_column(cur, "videos", "summary_path", "summary_path VARCHAR(500) AFTER summary")
+    _ensure_column(cur, "videos", "pushed_at", "pushed_at DATETIME AFTER summarized_at")
     cur.execute("UPDATE videos v JOIN bloggers b ON v.sec_uid = b.sec_uid SET v.nickname = b.nickname WHERE v.nickname IS NULL")
 
 
 def now_dt() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def start_of_week(reference: datetime | None = None) -> datetime:
+    """Monday 00:00 (UTC-naive, matching now_dt()) of the week containing `reference`
+    (defaults to now) — the cutoff videos_summarized_since() uses for "this week's videos"."""
+    reference = reference or now_dt()
+    monday = reference - timedelta(days=reference.weekday())
+    return monday.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def connect(**overrides: Any) -> pymysql.connections.Connection:
@@ -169,4 +190,23 @@ def mark_summarized(conn, aweme_id: str, *, summary: str, summary_path: str | No
 def mark_error(conn, aweme_id: str, *, error: str) -> None:
     with conn.cursor() as cur:
         cur.execute("UPDATE videos SET status='error', error=%s WHERE aweme_id=%s", (error, aweme_id))
+    conn.commit()
+
+
+def videos_summarized_since(conn, since: datetime) -> list[dict[str, Any]]:
+    """Every summarized video discovered since `since`, pushed or not — the weekly digest's
+    full, permanent content. Callers derive the still-needs-pushing subset by checking each
+    row's `pushed_at is None` themselves, so this stays a single consistent snapshot instead
+    of two queries that could disagree with each other."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT * FROM videos WHERE status='summarized' AND discovered_at >= %s ORDER BY discovered_at",
+            (since,),
+        )
+        return cur.fetchall()
+
+
+def mark_pushed(conn, aweme_id: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute("UPDATE videos SET pushed_at=%s WHERE aweme_id=%s", (now_dt(), aweme_id))
     conn.commit()

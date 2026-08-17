@@ -4,7 +4,9 @@ __pycache__/
 *.pyc
 *.txt
 videos/
+config/
 .trash/
+logs/
 credentials/
 .cache/
 request-nodriver/
