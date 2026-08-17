@@ -85,7 +85,11 @@ project-authored config).
 MySQL's `video_digest.bloggers` table from a personal sec_uid→category mapping
 (`config/watchlist_categories.yaml`) via `seed_bloggers.seed_bloggers()`. **scan** finds new
 videos from watched bloggers, narrowed to the categories in `config/scan_categories.yaml`
-(missing file means no filter — `daily_scan.load_scan_categories()`). **transcribe** processes
+(missing file means no filter — `daily_scan.load_scan_categories()`), paging each blogger
+newest-first and stopping early at whichever comes first: an already-known `aweme_id`, a video
+published before this week's cutoff (`db.start_of_week()` — it could never pass
+`week_digest_entries()`'s `published_at` filter below anyway, so downloading/transcribing it
+would be wasted work), or `DEFAULT_PER_BLOGGER_LIMIT` (20). **transcribe** processes
 each `discovered` video via `fetch_transcript.process_url()`. **summarize** sends each
 `transcribed` video's `.txt` to `summarize.py`'s local-LLM call, using the per-category focus in
 `config/category_focus.yaml` (unknown categories fall back to that file's `default` key). The
@@ -140,14 +144,20 @@ Facts that aren't obvious from reading any single file in isolation:
   always the base and is never replaced wholesale (a whole-ASR-segment replace rule was tried
   and dropped — one decorative on-screen graphic could out-vote and overwrite an otherwise
   correct ASR transcript). Each OCR segment is instead checked in time order against the ASR
-  text near its time-proportional expected position (`_locate_ocr_in_asr()`): an exact-substring
-  hit within a wide window confirms the text as-is; short of that, a sufficiently large
-  contiguous fuzzy match within a tighter window is reconciled character-by-character
-  (`_reconcile_span()`), patching only where the two actually disagree. An empty ASR segment (no
-  detected speech) is left alone rather than filled with on-screen text. `ocr=False` disables
-  this; a `diagnostics_dir` argument dumps the per-segment decision trace to
-  `.cache/diagnostics/<stem>.json` (not a final artifact). Any OCR-path failure (missing ffmpeg,
-  model/server startup failure) degrades to ASR-only rather than aborting.
+  text near its expected position (`_locate_ocr_in_asr()`): a real char->time position measured
+  by a word-level forced aligner (`DEFAULT_ALIGNER_MODEL =
+  mlx-community/Qwen3-ForcedAligner-0.6B-bf16`, a separate model from the ASR model, lazily
+  loaded only once real OCR segments exist) when alignment succeeded for that segment, else a
+  cruder time-proportional estimate that can drift on long segments since speech isn't uttered
+  at a constant chars-per-second rate. An exact-substring hit within a wide window around that
+  anchor confirms the text as-is; short of that, a sufficiently large contiguous fuzzy match
+  within a tighter window is reconciled character-by-character (`_reconcile_span()`), patching
+  only where the two actually disagree. An empty ASR segment (no detected speech) is left alone
+  rather than filled with on-screen text. `ocr=False` disables this; a `diagnostics_dir`
+  argument dumps the per-segment decision trace to `.cache/diagnostics/<stem>.json` (not a final
+  artifact). Any OCR-path or forced-aligner failure (missing ffmpeg, model/server startup
+  failure) degrades gracefully — aligner failure falls back to the time-proportional estimate,
+  OCR failure falls back to ASR-only — rather than aborting.
 - `asr/subtitle_ocr.py` samples frames via `ffmpeg`, keeps only frames whose downscaled
   grayscale thumbnail changed enough from the last kept frame (bounded by a max-skip-frames
   ceiling — an unbounded gap was observed to blind-skip a real caption change for 12s on a real

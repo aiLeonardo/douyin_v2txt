@@ -79,10 +79,14 @@ PaddleOCR-VL 只在低置信度时升级。用两张真实业务截图（IDE 代
 `transcribe.py` 在 ASR 完成后，对每个 ASR 分段找与之重叠时长占比最大的 OCR 片段（避免
 跨分段边界的字幕被重复计入两侧）；ASR 文本为空（无语音）时保留原样，不把画面文字当台词
 硬塞进去；否则文本一致直接沿用 ASR，冲突时若 OCR 文本覆盖了该分段多数时长则采信 OCR，
-判断不了则保留 ASR（确定性回退）。默认对视频输入自动开启，OCR
-链路本身失败（缺 ffmpeg、服务启动失败等）会打印提示后自动退化为纯 ASR 结果，不中断转写。
-`--diagnostics` 会把每段的判定过程（ASR/OCR 原文、覆盖率、命中的规则）写到
-`.cache/diagnostics/<stem>.json`，仅供调优核查，不是最终产物。
+判断不了则保留 ASR（确定性回退）。判定 OCR 片段在 ASR 文本中的预期落点时，优先用独立的
+字级强制对齐模型（`mlx-community/Qwen3-ForcedAligner-0.6B-bf16`，与 ASR 模型分开加载，
+只在真的存在 OCR 片段时才惰性加载）实测出的字符位置——比按时长比例估算的落点更准，长分段
+里语速并非匀速，比例估算会漂移；对齐失败（模型/加载出错）才退回比例估算。默认对视频输入
+自动开启，OCR 与强制对齐各自独立失败时都会打印提示并优雅降级（对齐失败退回比例估算，
+OCR 失败退回纯 ASR 结果），不中断转写。转写函数还有一个 `diagnostics_dir` 参数（非 CLI
+开关，当前流水线未启用）——传入时会把每段的判定过程（ASR/OCR 原文、覆盖率、命中的规则）
+写到 `.cache/diagnostics/<stem>.json`，仅供调优核查，不是最终产物。
 
 ## Requirements
 
@@ -147,9 +151,12 @@ The TXT file is the sole transcription artifact.
    `bloggers` 表——每次运行都会自动重新同步一遍（幂等 upsert，开销很小），不需要单独
    先手动跑一次。
 1. **扫描**：先按 `config/scan_categories.yaml`（本次运行只扫描哪些分类，未提交到
-   仓库；文件不存在则不过滤）筛出要扫描的博主，再对每位博主翻页
-   `list_user_videos.iter_user_videos()`，遇到已入库的视频即停止翻页，新视频写入
-   `video_digest.videos`（`status=discovered`）。
+   仓库；文件不存在则不过滤）筛出要扫描的博主，再对每位博主按最新到最旧翻页
+   `list_user_videos.iter_user_videos()`，遇到以下任一条件即停止翻页：已入库的视频、
+   发布时间早于本周起点（`db.start_of_week()`）的视频——反正也进不了下面第 4 步按
+   `published_at` 过滤的摘要范围，翻到这里下载/转写纯属浪费——或达到单博主上限
+   `DEFAULT_PER_BLOGGER_LIMIT`（20）；新视频写入 `video_digest.videos`
+   （`status=discovered`）。
 2. **转写**：对每条 `discovered` 视频复用 `fetch_transcript.process_url()` 下载/转写
    逻辑，产出 `videos/douyin<id>.txt`（`status=transcribed`）。
 3. **提炼**：把转写文本发给本机 OpenAI 兼容大模型服务（`watchlist/summarize.py`，按
