@@ -90,6 +90,7 @@ class _Tee:
     def write(self, data: str) -> int:
         for stream in self._streams:
             stream.write(data)
+            stream.flush()
         return len(data)
 
     def flush(self) -> None:
