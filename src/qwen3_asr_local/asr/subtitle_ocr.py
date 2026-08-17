@@ -30,6 +30,16 @@ warnings.filterwarnings(
     module=r"paddlex\.inference\.models\.doc_vlm\.predictor",
 )
 
+# paddle's cpp_extension helper warns once at import time if ccache is missing, in case a
+# custom C++ op needs JIT compiling — this project never triggers that path (mlx-vlm-server
+# backend only), so the warning is pure noise here.
+warnings.filterwarnings(
+    "ignore",
+    message=r"No ccache found\.",
+    category=UserWarning,
+    module=r"paddle\.utils\.cpp_extension\.extension_utils",
+)
+
 DEFAULT_OCR_MODEL = "mlx-community/PaddleOCR-VL-1.5-bf16"
 DEFAULT_SERVER_PORT = 8642
 DEFAULT_FRAME_INTERVAL = 1.0
