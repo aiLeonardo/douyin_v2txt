@@ -14,8 +14,11 @@ without needing to be told which stage to skip:
                   config/scan_categories.yaml (see load_scan_categories()).
   1. scan         for each blogger in db.py's `bloggers` table (after the scan_categories.yaml
                   filter), page list_user_videos.iter_user_videos() newest-first and stop at the
-                  first already-known aweme_id (or DEFAULT_PER_BLOGGER_LIMIT, whichever comes
-                  first); new videos are inserted with status='discovered'.
+                  first already-known aweme_id, the first video published before this week's
+                  cutoff (db.start_of_week()) — it could never pass week_digest_entries()'s
+                  published_at filter anyway, so there's no point downloading/transcribing it —
+                  or DEFAULT_PER_BLOGGER_LIMIT, whichever comes first; new videos are inserted
+                  with status='discovered'.
   2. transcribe   every status='discovered' video is downloaded+transcribed via
                   fetch_transcript.process_url() — platform subtitle when available, otherwise
                   download + Qwen3-ASR with OCR fusion. Success -> status='transcribed'.
@@ -61,7 +64,7 @@ from ..douyin.download import ensure_cookie_file
 from ..douyin.fetch_transcript import process_url
 from . import db, seed_bloggers, summarize, wechat_push
 
-DEFAULT_PER_BLOGGER_LIMIT = 5
+DEFAULT_PER_BLOGGER_LIMIT = 20
 DEFAULT_REQUEST_DELAY = 5.0
 DEFAULT_CHUNK_DURATION = 1200.0
 DEFAULT_SCAN_CATEGORIES_FILE = PROJECT_DIR / "config" / "scan_categories.yaml"
@@ -130,6 +133,7 @@ def discover_new_videos(
     if active_categories is not None:
         bloggers = [b for b in bloggers if b["category"] in active_categories]
     print(f"[扫描] {len(bloggers)} 位博主" + (f"（已按分类名单过滤为 {active_categories}）" if active_categories is not None else ""))
+    week_cutoff_ts = db.start_of_week().timestamp()
     total_new = 0
     for blogger in bloggers:
         sec_uid = blogger["sec_uid"]
@@ -142,6 +146,13 @@ def discover_new_videos(
                 if db.video_known(conn, aweme_id):
                     # newest-first pagination: everything older than a known video is
                     # already known too, no need to keep paging this blogger.
+                    break
+                create_time = aweme.get("create_time")
+                if create_time is not None and create_time < week_cutoff_ts:
+                    # newest-first pagination: everything older than this week's cutoff
+                    # is also older, and can never make it into week_digest_entries()'s
+                    # published_at filter — stop here instead of downloading/transcribing
+                    # a video that no downstream step will ever consume.
                     break
                 db.insert_discovered_video(
                     conn,
