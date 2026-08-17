@@ -178,7 +178,7 @@ def discover_new_videos(
 
 def transcribe_pending(
     conn, cookie_file: Path, output_dir: Path, *,
-    model_name: str, get_model, chunk_duration: float, ocr: bool, request_delay: float,
+    model_name: str, get_model, get_aligner_model, chunk_duration: float, ocr: bool, request_delay: float,
 ) -> None:
     pending = db.videos_by_status(conn, "discovered")
     print(f"[转写] 待处理 {len(pending)} 条")
@@ -196,6 +196,7 @@ def transcribe_pending(
                 ocr_server_port=subtitle_ocr.DEFAULT_SERVER_PORT,
                 ocr_model=subtitle_ocr.DEFAULT_OCR_MODEL,
                 diagnostics_dir=None,
+                get_aligner_model=get_aligner_model,
             )
         except Exception as error:
             print(f"    error: {error}", file=sys.stderr)
@@ -343,9 +344,17 @@ def _run() -> int:
             loaded_model[0] = transcribe.load_asr_model(transcribe.DEFAULT_MODEL)
         return loaded_model[0]
 
+    loaded_aligner_model: list[Any] = [None]
+
+    def get_aligner_model() -> Any:
+        if loaded_aligner_model[0] is None:
+            print(f"Loading {transcribe.DEFAULT_ALIGNER_MODEL} with MLX/Metal…")
+            loaded_aligner_model[0] = transcribe.load_forced_aligner_model(transcribe.DEFAULT_ALIGNER_MODEL)
+        return loaded_aligner_model[0]
+
     transcribe_pending(
         conn, cookie_file, output_dir,
-        model_name=transcribe.DEFAULT_MODEL, get_model=get_model,
+        model_name=transcribe.DEFAULT_MODEL, get_model=get_model, get_aligner_model=get_aligner_model,
         chunk_duration=DEFAULT_CHUNK_DURATION, ocr=ASR_OCR_ENABLED, request_delay=DEFAULT_REQUEST_DELAY,
     )
     print()

@@ -120,6 +120,7 @@ def process_url(
     ocr_server_port: int,
     ocr_model: str,
     diagnostics_dir: Path | None,
+    get_aligner_model: Callable[[], Any] | None = None,
 ) -> bool:
     """Process one video URL. Returns True if it made real network calls, False if skipped."""
     # Skip without touching the network at all when the URL's own video ID shows
@@ -179,6 +180,7 @@ def process_url(
             ocr_server_port=ocr_server_port,
             ocr_model=ocr_model,
             diagnostics_dir=diagnostics_dir,
+            get_aligner_model=get_aligner_model,
         )
         transcribe.apply_replacements(record, replacements)
         transcribe.write_output(record, video_file.with_suffix(""))

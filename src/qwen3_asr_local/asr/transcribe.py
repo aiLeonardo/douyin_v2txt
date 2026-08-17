@@ -13,14 +13,24 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+
+import numpy as np
 
 from . import subtitle_ocr
 from ..config import PROJECT_DIR
 
 DEFAULT_MODEL = "mlx-community/Qwen3-ASR-1.7B-bf16"
+# Word-level forced aligner (separate model/weights from the ASR model above): given audio +
+# an already-known transcript, it returns a precise start/end timestamp per character/word.
+# Used to replace fuse_asr_with_ocr()'s time-proportional anchor estimate — which drifts on
+# long segments since speech isn't uttered at a constant characters-per-second rate — with a
+# real measured position. No BF16 build exists upstream for this aligner (unlike the ASR
+# model), so this is the only quantization on offer, not a quality trade-off made here.
+DEFAULT_ALIGNER_MODEL = "mlx-community/Qwen3-ForcedAligner-0.6B-8bit"
 VIDEO_EXTENSIONS = {".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 DEFAULT_CACHE_DIR = PROJECT_DIR / ".cache"
+ALIGNER_SAMPLE_RATE = 16000
 
 # An OCR segment must place at least this many characters in one contiguous run inside
 # the ASR text before it's trusted as "the same content, possibly misheard" rather than
@@ -135,14 +145,17 @@ def _locate_ocr_in_asr(asr_text: str, ocr_text: str, anchor: int) -> tuple[int, 
     has no sufficiently large, contiguous match nearby — meaning it's unrelated on-screen
     text (e.g. a decorative graphic), not a caption of the same speech ASR transcribed.
 
-    The anchor is only a proportional time-to-character estimate (there's no word-level
-    ASR alignment to work from), so it can drift from the true position — enough, on a
-    long single-chunk transcript, to land closer to an unrelated but superficially similar
-    phrase than to the real match a bit further away. An exact substring hit is unambiguous
-    evidence of the right spot regardless of distance from the anchor (and is a safe,
-    no-op confirmation either way), so it's tried first over a wide net; the tight,
-    anchor-centered fuzzy search is reserved for finding genuine mismatches to patch, where
-    searching too far afield risks "correcting" ASR text against an unrelated moment.
+    The anchor is normally a forced-aligner-derived character position (see
+    _char_pos_at_time()/_build_char_time_maps()) — a real measured position, not an
+    estimate. It falls back to a proportional time-to-character estimate only when forced
+    alignment wasn't available for this segment (aligner disabled/failed), which can drift
+    from the true position — enough, on a long single-chunk transcript, to land closer to
+    an unrelated but superficially similar phrase than to the real match a bit further
+    away. An exact substring hit is unambiguous evidence of the right spot regardless of
+    distance from the anchor (and is a safe, no-op confirmation either way), so it's tried
+    first over a wide net; the tight, anchor-centered fuzzy search is reserved for finding
+    genuine mismatches to patch, where searching too far afield risks "correcting" ASR text
+    against an unrelated moment.
     """
     exact_radius = max(len(ocr_text) * 20, 500)
     exact_start = max(0, anchor - exact_radius)
@@ -206,19 +219,80 @@ def _reconcile_span(asr_span: str, ocr_text: str) -> tuple[str, bool]:
     return "".join(pieces), changed
 
 
+def _align_words_to_text(text: str, items: list[Any]) -> list[tuple[int, int, float, float]]:
+    """Map each forced-aligner item back onto its character span in the original text.
+
+    The aligner retokenizes text itself (encode_timestamp()) — CJK chars kept as-is, but
+    punctuation/whitespace dropped — so item.text isn't a 1:1 slice of text by index. Since
+    the aligner's tokens are emitted in text order, a left-to-right str.find() walk recovers
+    each token's real character span unambiguously.
+    """
+    spans = []
+    pos = 0
+    for item in items:
+        idx = text.find(item.text, pos)
+        if idx == -1:
+            continue
+        spans.append((idx, idx + len(item.text), item.start_time, item.end_time))
+        pos = idx + len(item.text)
+    return spans
+
+
+def _char_pos_at_time(char_time_map: list[tuple[int, int, float, float]], target_time: float) -> int | None:
+    """Find the character position in a segment's text closest to target_time, using a
+    forced-aligner-derived char->time map instead of a linear time-proportional guess."""
+    if not char_time_map:
+        return None
+    best = min(char_time_map, key=lambda span: min(abs(span[2] - target_time), abs(span[3] - target_time)))
+    return (best[0] + best[1]) // 2
+
+
+def _build_char_time_maps(
+    aligner_model: Any,
+    audio_path: Path,
+    segments: list[dict[str, Any]],
+) -> dict[int, list[tuple[int, int, float, float]]]:
+    """Run forced alignment per ASR segment, returning a char->absolute-time map per segment
+    index. Each segment is aligned against its own audio slice (not the whole file at once)
+    since the aligner retranscribes-by-position rather than by ASR chunk boundary.
+    """
+    from mlx_audio.stt.utils import load_audio
+
+    audio = np.asarray(load_audio(str(audio_path)), dtype=np.float32)
+    char_time_maps: dict[int, list[tuple[int, int, float, float]]] = {}
+    for index, segment in enumerate(segments):
+        start, end = segment.get("start"), segment.get("end")
+        text = str(segment.get("text", ""))
+        if start is None or end is None or end <= start or not text.strip():
+            continue
+        start_sample = max(0, int(start * ALIGNER_SAMPLE_RATE))
+        end_sample = min(len(audio), int(end * ALIGNER_SAMPLE_RATE))
+        if end_sample <= start_sample:
+            continue
+        language = str(segment.get("language") or "Chinese")
+        result = aligner_model.generate(audio=audio[start_sample:end_sample], text=text, language=language)
+        char_time_maps[index] = [
+            (char_start, char_end, start + t0, start + t1)
+            for char_start, char_end, t0, t1 in _align_words_to_text(text, list(result))
+        ]
+    return char_time_maps
+
+
 def fuse_asr_with_ocr(
     record: dict[str, Any],
     ocr_segments: list[subtitle_ocr.OcrSegment],
+    char_time_maps: dict[int, list[tuple[int, int, float, float]]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Use burned-in subtitles to check the ASR transcript, patching only verified errors.
 
     The ASR transcript is the base text throughout — OCR never replaces a whole segment.
     Each OCR segment is checked in chronological order against the ASR text near its
-    time-proportional expected position; a sufficiently large, contiguous textual match
-    confirms it corresponds to the same speech, and only the characters where the two
-    disagree at that spot are patched in from OCR. An OCR segment with no such match
-    (unrelated on-screen text — captions of other speech, decorative graphics) is skipped
-    and the ASR text there is left untouched, exactly as it was transcribed.
+    expected position — a forced-aligner-derived character position when char_time_maps
+    covers that segment, else a cruder time-proportional estimate; a sufficiently large,
+    contiguous textual match confirms it corresponds to the same speech, and only the
+    characters where the two disagree at that spot are patched in from OCR. An OCR segment
+    with no such match (unrelated on-screen text — captions of other speech, decorative
+    graphics) is skipped and the ASR text there is left untouched, exactly as transcribed.
     """
     segments = record["segments"]
 
@@ -255,6 +329,7 @@ def fuse_asr_with_ocr(
 
         duration = end - start
         text_len = len(asr_text)
+        char_time_map = char_time_maps.get(index) if char_time_maps else None
         segment_changed = False
         for ocr in sorted(assigned_ocr[index], key=lambda o: o.start):
             ocr_text = _normalized_text(ocr.text)
@@ -266,7 +341,9 @@ def fuse_asr_with_ocr(
                 continue
 
             center_time = (max(ocr.start, start) + min(ocr.end, end)) / 2
-            anchor = int((center_time - start) / duration * text_len)
+            anchor = _char_pos_at_time(char_time_map, center_time) if char_time_map else None
+            if anchor is None:
+                anchor = int((center_time - start) / duration * text_len)
             span = _locate_ocr_in_asr(asr_text, ocr_text, anchor)
             if span is None:
                 entry["action"] = "skipped_no_match"
@@ -279,8 +356,16 @@ def fuse_asr_with_ocr(
                 entry["action"] = "patched"
                 entry["before"] = asr_text[span_start:span_end]
                 entry["after"] = new_span
+                delta = len(new_span) - (span_end - span_start)
                 asr_text = asr_text[:span_start] + new_span + asr_text[span_end:]
                 text_len = len(asr_text)
+                if char_time_map and delta:
+                    # Keep the map's character indices in sync with asr_text as it's patched,
+                    # so later OCR segments in this same loop still anchor correctly.
+                    char_time_map = [
+                        (cs + delta, ce + delta, t0, t1) if cs >= span_end else (cs, ce, t0, t1)
+                        for cs, ce, t0, t1 in char_time_map
+                    ]
                 segment_changed = True
             else:
                 entry["action"] = "confirmed_match"
@@ -310,6 +395,13 @@ def load_asr_model(model_name: str) -> Any:
     return load(model_name)
 
 
+def load_forced_aligner_model(model_name: str) -> Any:
+    """Load the MLX-Audio forced-aligner model, deferring the heavy import until needed."""
+    from mlx_audio.stt import load
+
+    return load(model_name)
+
+
 def transcribe_source(
     model: Any,
     source: Path,
@@ -326,12 +418,16 @@ def transcribe_source(
     ocr_model: str = subtitle_ocr.DEFAULT_OCR_MODEL,
     cache_dir: Path | None = None,
     diagnostics_dir: Path | None = None,
+    get_aligner_model: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Run Qwen3-ASR on one audio/video file and return a transcription record.
 
     For video sources, also runs burned-in subtitle OCR (unless ocr=False or it fails) and
     overlays it onto conflicting ASR segments per fuse_asr_with_ocr(); OCR failure never
-    aborts transcription, it just leaves the ASR-only result in place.
+    aborts transcription, it just leaves the ASR-only result in place. get_aligner_model, if
+    given, is called lazily (only once OCR segments actually exist) to load the forced-aligner
+    model that gives fuse_asr_with_ocr() a precise char->time map instead of its cruder
+    time-proportional fallback; aligner failure degrades the same way OCR failure does.
     """
     started = time.perf_counter()
     with audio_input(source) as model_input:
@@ -342,25 +438,32 @@ def transcribe_source(
             verbose=verbose,
             system_prompt=system_prompt,
         )
-    elapsed = time.perf_counter() - started
-    record = result_to_dict(result, source, model_name, elapsed)
+        elapsed = time.perf_counter() - started
+        record = result_to_dict(result, source, model_name, elapsed)
 
-    if ocr and source.suffix.lower() in VIDEO_EXTENSIONS:
-        try:
-            ocr_segments = subtitle_ocr.extract_ocr_segments(
-                source,
-                cache_dir=cache_dir or DEFAULT_CACHE_DIR,
-                frame_interval=ocr_frame_interval,
-                diff_threshold=ocr_diff_threshold,
-                server_port=ocr_server_port,
-                model=ocr_model,
-            )
-        except RuntimeError as error:
-            print(f"  画面字幕 OCR 跳过（{error}），保留纯 ASR 结果。", file=sys.stderr)
-            ocr_segments = []
-        if ocr_segments:
-            record, diagnostics = fuse_asr_with_ocr(record, ocr_segments)
-            if diagnostics_dir is not None:
-                write_diagnostics(diagnostics_dir, source, diagnostics)
+        if ocr and source.suffix.lower() in VIDEO_EXTENSIONS:
+            try:
+                ocr_segments = subtitle_ocr.extract_ocr_segments(
+                    source,
+                    cache_dir=cache_dir or DEFAULT_CACHE_DIR,
+                    frame_interval=ocr_frame_interval,
+                    diff_threshold=ocr_diff_threshold,
+                    server_port=ocr_server_port,
+                    model=ocr_model,
+                )
+            except RuntimeError as error:
+                print(f"  画面字幕 OCR 跳过（{error}），保留纯 ASR 结果。", file=sys.stderr)
+                ocr_segments = []
+            if ocr_segments:
+                char_time_maps = None
+                if get_aligner_model is not None:
+                    try:
+                        char_time_maps = _build_char_time_maps(get_aligner_model(), model_input, record["segments"])
+                    except Exception as error:
+                        print(f"  字级对齐跳过（{error}），OCR 校验退回时间比例估算。", file=sys.stderr)
+                        char_time_maps = None
+                record, diagnostics = fuse_asr_with_ocr(record, ocr_segments, char_time_maps)
+                if diagnostics_dir is not None:
+                    write_diagnostics(diagnostics_dir, source, diagnostics)
 
     return record
