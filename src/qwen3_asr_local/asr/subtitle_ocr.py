@@ -319,7 +319,21 @@ def _merge_segments(
 
     active: dict[tuple[str, str], dict] = {}
     finished: list[OcrSegment] = []
-    for (timestamp, _own_window_end, blocks), window_end in zip(frame_blocks, boundaries):
+    previous_own_window_end: float | None = None
+    for (timestamp, own_window_end, blocks), window_end in zip(frame_blocks, boundaries):
+        if previous_own_window_end is not None and own_window_end != previous_own_window_end:
+            # Crossed into a new sampling window (a real, unsampled gap sits between them) —
+            # close every still-active block here even if the same (label, text) reappears in
+            # the new window, since nothing proves it survived the gap rather than reappearing
+            # independently. Without this, a key that never drops out of current_keys across the
+            # boundary (e.g. a persistent watermark) keeps extending across the unsampled gap.
+            for entry in active.values():
+                finished.append(
+                    OcrSegment(entry["start"], entry["end"], entry["text"], entry["label"], entry["frame_count"])
+                )
+            active = {}
+        previous_own_window_end = own_window_end
+
         current_keys = set()
         for label, text in blocks:
             key = (label, _normalize(text))
