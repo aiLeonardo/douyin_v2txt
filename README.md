@@ -81,7 +81,8 @@ PaddleOCR-VL 只在低置信度时升级。用两张真实业务截图（IDE 代
 硬塞进去；否则文本一致直接沿用 ASR，冲突时若 OCR 文本覆盖了该分段多数时长则采信 OCR，
 判断不了则保留 ASR（确定性回退）。判定 OCR 片段在 ASR 文本中的预期落点时，优先用独立的
 字级强制对齐模型（`mlx-community/Qwen3-ForcedAligner-0.6B-bf16`，与 ASR 模型分开加载，
-只在真的存在 OCR 片段时才惰性加载）实测出的字符位置——比按时长比例估算的落点更准，长分段
+只要 ASR 检测到语音就提前加载，不等 OCR 先找到字幕——它的字符->时间映射同时决定 OCR
+该在哪些时间窗口抽帧，不只是事后用来定位匹配点）实测出的字符位置——比按时长比例估算的落点更准，长分段
 里语速并非匀速，比例估算会漂移；对齐失败（模型/加载出错）才退回比例估算。默认对视频输入
 自动开启，OCR 与强制对齐各自独立失败时都会打印提示并优雅降级（对齐失败退回比例估算，
 OCR 失败退回纯 ASR 结果），不中断转写。转写函数还有一个 `diagnostics_dir` 参数（非 CLI
@@ -146,35 +147,42 @@ The TXT file is the sole transcription artifact.
 项目是单一入口：**一条命令 `qwen3-asr` 跑完全程**（`watchlist/daily_scan.py`），没有任何
 参数可以跳过某个环节——全流程五个阶段每次都按规则完整跑一遍：
 
-0. **接入**：从 `config/watchlist_categories.yaml`（个人维护的 sec_uid → 分类映射，
-   YAML 格式，未提交到仓库）把选定的关注博主同步进本机 MySQL `video_digest` 库的
-   `bloggers` 表——每次运行都会自动重新同步一遍（幂等 upsert，开销很小），不需要单独
-   先手动跑一次。
-1. **扫描**：先按 `config/scan_categories.yaml`（本次运行只扫描哪些分类，未提交到
-   仓库；文件不存在则不过滤）筛出要扫描的博主，再对每位博主按最新到最旧翻页
-   `list_user_videos.iter_user_videos()`，遇到以下任一条件即停止翻页：已入库的视频、
-   发布时间早于本周起点（`db.start_of_week()`）的视频——反正也进不了下面第 4 步按
-   `published_at` 过滤的摘要范围，翻到这里下载/转写纯属浪费——或达到单博主上限
-   `DEFAULT_PER_BLOGGER_LIMIT`（20）；新视频写入 `video_digest.videos`
+0. **接入**：从 `config/watchlist_categories.yaml`（个人维护的关注博主名单，按分类
+   分组，每条 `{ id, nickname, excluded? }`，YAML 格式，未提交到仓库）把未标记
+   `excluded: true` 的关注博主同步进本机 MySQL `video_digest` 库的 `bloggers` 表——
+   每次运行都会自动重新同步一遍（幂等 upsert，开销很小），不需要单独先手动跑一次。
+1. **扫描**：先按 `config/categories.yaml`（各分类的 `active` 字段，默认为
+   true；文件不存在则整个 run 失败）筛出要扫描的分类，再按 `watchlist_categories.yaml`
+   当前未标记 `excluded: true` 的 sec_uid 二次过滤——即使某博主已被同步进 DB，只要
+   从名单里删掉或标记排除，也会立刻停止扫描（DB 里的历史行不会被删除）——然后对每位
+   博主按最新到最旧翻页 `list_user_videos.iter_user_videos()`，遇到以下任一条件即
+   停止翻页：已入库的视频、发布时间早于本周起点（`db.start_of_week()`）的视频——反正
+   也进不了下面第 4 步按 `published_at` 过滤的摘要范围，翻到这里下载/转写纯属浪费——
+   或达到单博主上限 `DEFAULT_PER_BLOGGER_LIMIT`（20）；新视频写入 `video_digest.videos`
    （`status=discovered`）。
 2. **转写**：对每条 `discovered` 视频复用 `fetch_transcript.process_url()` 下载/转写
    逻辑，产出 `videos/douyin<id>.txt`（`status=transcribed`）。
 3. **提炼**：把转写文本发给本机 OpenAI 兼容大模型服务（`watchlist/summarize.py`，按
-   `config/category_focus.yaml`——博主分类 → 提炼侧重说明，未提交到仓库——定制提炼
-   重点，未收录的分类落到该文件的 `default` 键），摘要同时写入数据库列和
-   `videos/douyin<id>.summary.txt` 文件（`status=summarized`）。
+   `config/categories.yaml` 各分类的 `focus` 字段定制提炼重点，未收录的分类落到
+   `default` 键），摘要同时写入数据库列和 `videos/douyin<id>.summary.txt` 文件
+   （`status=summarized`）。
 4. **推送**：摘要文件范围是"本周（`db.start_of_week()`，周一 0 点起）**发布**的视频"——
    按 `published_at`（抖音真实发布时间，非我方发现时间）判断，不按 `discovered_at`，否则
    博主首次接入监控时翻出来的历史存量视频会被误判成"本周更新"。全部 `status=summarized`
    的视频，不分是否已推送——每次运行都整份重写同一个
    `videos/digest/<本周周一日期>.md`（一周一个文件，不是按天），所以文件内容永远是
    当周最新完整状态，不会因为分几天跑就散成互不更新的多份快照。真正要推的只是其中
-   `pushed_at IS NULL`（`videos` 表字段，记录摘要是否已确认成功推送过）的子集，同时
-   提炼一份更简短的版本（每条视频只取"一句话总结"，不含完整要点）通过
-   `wechat_push.py` 推到微信——依赖另一个项目 `gowechat_bot` 已经常驻跑着的
+   `pushed_at IS NULL`（`videos` 表字段，记录该视频是否已确认成功推送过）的子集，
+   逐条通过 `wechat_push.push_video()` 推到微信——每条视频独立推送、独立标记，推送的
+   是该视频的完整摘要内容（不是一句话简报，也不引用回 digest 文件：微信/手机端和
+   digest 文件/PC 端是两个独立入口），单条内容超过 `MAX_MESSAGE_CHARS` 才拆成多条
+   消息依次发送，绝不截断。依赖另一个项目 `gowechat_bot` 已经常驻跑着的
    `weixinbot goapi -d`（`POST 127.0.0.1:8765/api/send`），本仓库不负责启动/管理那个
-   进程；推送失败只记日志、`pushed_at` 保持 `NULL`，不会导致整次运行
-   失败，也不会丢——下次运行会自动重试。
+   进程；只有确认发送成功才写 `pushed_at`，某条视频推送失败只记日志、`pushed_at` 保持
+   `NULL`，不影响其他视频，也不会导致整次运行失败——下次运行会自动重试。推送进度精确到
+   消息条数（`videos.pushed_batches`）：一条视频被拆成多条消息时，若发到一半失败，
+   下次重试只续发已确认送达之后的部分，不会把前面已经送达的消息重发一遍造成微信里
+   重复消息。
 
 这条流水线只走命令行，想更新就手动跑一次 `uv run qwen3-asr`，仓库里没有定时/
 自动化机制。每次运行都会强制把完整输出另存一份到 `logs/scan_<时间戳>.log`（无开关可关闭——
@@ -230,12 +238,12 @@ qwen3-asr-local/
 │       ├── db.py                      # MySQL video_digest 存储
 │       ├── seed_bloggers.py           # 监控名单刷新，供 daily_scan.py 调用（无独立 CLI）
 │       ├── summarize.py               # 本地大模型提炼
-│       ├── wechat_push.py             # 简报推送到微信（gowechat_bot goapi）
+│       ├── wechat_push.py             # 逐视频全文推送到微信（gowechat_bot goapi）
 │       └── daily_scan.py              # → qwen3-asr（唯一入口）
 ├── scripts/                           # 开发期工具；reset_daily_scan.sh 仅限人工手动执行
 ├── logs/                              # qwen3-asr 每次运行的日志文件（gitignore）
-├── config/                            # 三份个人 YAML 配置（均 gitignore）：
-│                                       # watchlist_categories.yaml / scan_categories.yaml / category_focus.yaml
+├── config/                            # 两份个人 YAML 配置（均 gitignore）：
+│                                       # watchlist_categories.yaml / categories.yaml
 └── videos/                            # 示例或待转写的媒体文件、监控流水线产物
 ```
 
@@ -248,7 +256,7 @@ qwen3-asr-local/
 - `douyin/list_user_videos.py` 纯 HTTP 列出博主主页视频，无需浏览器或签名算法，同样读取 `credentials/douyin_cookie.json`。
 - `douyin/fetch_transcript.py` 的 `process_url()` 复用以上模块的函数，处理单条视频链接的"有字幕直接用 → 无字幕转 ASR"完整流程；被 `watchlist/daily_scan.py` 直接复用。
 - `videos/` 是监控流水线转写/摘要/日报的输出目录。
-- `config/` 存放三份个人 YAML 配置（均 gitignore）：`watchlist_categories.yaml`（sec_uid → 分类）、`scan_categories.yaml`（本次运行只扫描哪些分类）、`category_focus.yaml`（每个分类的 LLM 提炼侧重说明）。
+- `config/` 存放两份个人 YAML 配置（均 gitignore）：`watchlist_categories.yaml`（按分类分组的关注博主名单，每条 `{ id, nickname, excluded? }`）、`categories.yaml`（每个分类的 `active`——本次是否扫描——与 `focus`——LLM 提炼侧重说明）。
 
 ## 本地源码参考
 
