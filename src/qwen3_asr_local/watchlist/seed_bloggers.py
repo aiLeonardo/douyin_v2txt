@@ -34,6 +34,8 @@ def load_category_map(path: Path) -> dict[str, str]:
     if not path.exists():
         raise FileNotFoundError(f"分类映射文件不存在: {path}")
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path} 顶层必须是「分类 -> 条目列表」的映射，实际为 {type(raw).__name__}")
     category_map: dict[str, str] = {}
     for category, entries in raw.items():
         for entry in entries or []:

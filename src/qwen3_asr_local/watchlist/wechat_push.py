@@ -16,9 +16,9 @@ the bot) is caught and printed, never raised — daily_scan.py's other stages mu
 because a push notification couldn't be delivered.
 
 Recording is per-batch, not per-video: push_video()'s `already_sent` skips batches a previous
-run already confirmed delivered, and its return value is the new cumulative confirmed count —
-so a video whose 3-message push fails on batch 2 doesn't get batch 1 resent (and duplicated in
-the user's WeChat) on the next retry.
+run already confirmed delivered, and its return value's first element is the new cumulative
+confirmed count — so a video whose 3-message push fails on batch 2 doesn't get batch 1 resent
+(and duplicated in the user's WeChat) on the next retry.
 """
 
 from __future__ import annotations
@@ -36,15 +36,25 @@ def _pack_lines_into_batches(header: str, lines: list[str]) -> list[str]:
     """Greedily pack lines into as-few batches as fit under MAX_MESSAGE_CHARS, splitting only
     at line boundaries so a long summary's bullet points never get cut mid-sentence."""
     budget = MAX_MESSAGE_CHARS - len(header) - 20  # room for the "（i/n）" suffix + blank line
+    chunks: list[str] = []
+    for line in lines:
+        if len(line) <= budget:
+            chunks.append(line)
+        else:
+            # A single line longer than the whole per-batch budget (e.g. one LLM-generated
+            # paragraph with no internal newline) can't be packed as one unit — split it into
+            # budget-sized pieces so no batch ever exceeds MAX_MESSAGE_CHARS regardless.
+            chunks.extend(line[i:i + budget] for i in range(0, len(line), budget))
+
     batches: list[list[str]] = [[]]
     length = 0
-    for line in lines:
-        line_len = len(line) + 1
-        if length + line_len > budget and batches[-1]:
+    for chunk in chunks:
+        chunk_len = len(chunk) + 1
+        if length + chunk_len > budget and batches[-1]:
             batches.append([])
             length = 0
-        batches[-1].append(line)
-        length += line_len
+        batches[-1].append(chunk)
+        length += chunk_len
 
     total = len(batches)
     return [
@@ -79,15 +89,17 @@ def _send_message(message: str) -> bool:
     return True
 
 
-def push_video(entry: dict[str, Any], *, already_sent: int = 0) -> int:
+def push_video(entry: dict[str, Any], *, already_sent: int = 0) -> tuple[int, int]:
     """Send one video's not-yet-confirmed WeChat message batches, skipping the leading
-    `already_sent` batches a previous run already confirmed delivered. Returns the new
-    cumulative count of confirmed batches — equal to the video's total batch count only when
-    every batch was sent successfully this call, less than that if one failed partway."""
+    `already_sent` batches a previous run already confirmed delivered. Returns (sent, total):
+    `sent` is the new cumulative count of confirmed batches — equal to `total` only when every
+    batch was sent successfully this call, less than that if one failed partway. `total` is
+    computed here (not by a second, separate build_video_message_batches() call at the caller)
+    so it can never disagree with the batches actually sent."""
     batches = build_video_message_batches(entry)
     sent = already_sent
     for message in batches[already_sent:]:
         if not _send_message(message):
-            return sent
+            break
         sent += 1
-    return sent
+    return sent, len(batches)

@@ -97,9 +97,15 @@ def load_categories_config(path: Path) -> dict[str, dict[str, Any]]:
     if not path.exists():
         raise FileNotFoundError(f"分类配置文件不存在: {path}")
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path} 顶层必须是「分类 -> 配置」的映射，实际为 {type(raw).__name__}")
     for category, cfg in raw.items():
         if not isinstance(cfg, dict) or "focus" not in cfg:
             raise ValueError(f"{path} 中分类 {category!r} 配置无效：必须是包含 focus 字段的映射，实际为 {cfg!r}")
+        if "active" in cfg and not isinstance(cfg["active"], bool):
+            raise ValueError(
+                f"{path} 中分类 {category!r} 的 active 字段必须是布尔值 true/false，实际为 {cfg['active']!r}"
+            )
     return raw
 
 
@@ -362,13 +368,25 @@ def _run() -> int:
         )
         print(f"[接入] 已同步监控名单 {seeded}/{total} 位博主\n")
 
-    if not db.list_bloggers(conn):
+    watched_bloggers = db.list_bloggers(conn)
+    if not watched_bloggers:
         print(f"watchlist 为空：{seed_bloggers.DEFAULT_CATEGORIES_FILE} 缺失或未命中任何博主，请检查该分类映射文件", file=sys.stderr)
         conn.close()
         return 2
 
     cookies = load_cookies(cookie_file)
     categories_config = load_categories_config(DEFAULT_CATEGORIES_CONFIG_FILE)
+    # "default" is reserved in categories.yaml as summarize_pending()'s fallback focus key, not
+    # a real scannable category, so it's always excluded here — but watchlist_categories.yaml is
+    # a separate, hand-edited file with no such reservation; warn if a real category there
+    # happens to collide with the name, since that group would otherwise stop being scanned
+    # with no error at all.
+    if any(b["category"] == "default" for b in watched_bloggers):
+        print(
+            "警告: watchlist 中存在名为 default 的分类，该名字被 categories.yaml 保留为提炼默认 focus 键，"
+            "扫描阶段会无条件排除该分类下的所有博主 —— 请为该分类改名",
+            file=sys.stderr,
+        )
     active_categories = [c for c, cfg in categories_config.items() if c != "default" and cfg.get("active", True)]
     active_sec_uids = set(category_map.keys()) if category_map is not None else None
     total_new = discover_new_videos(
@@ -420,8 +438,7 @@ def _run() -> int:
         print(f"\n本周摘要（共 {len(entries)} 条，待推送 {len(pending)} 条）→ {digest_path}")
         for entry in pending:
             aweme_id = entry["aweme_id"]
-            total_batches = len(wechat_push.build_video_message_batches(entry))
-            sent = wechat_push.push_video(entry, already_sent=entry["pushed_batches"])
+            sent, total_batches = wechat_push.push_video(entry, already_sent=entry["pushed_batches"])
             if sent > entry["pushed_batches"]:
                 db.update_pushed_batches(conn, aweme_id, sent)
             if sent >= total_batches:

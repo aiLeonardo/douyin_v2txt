@@ -104,6 +104,13 @@ def _ensure_schema_migrations(cur) -> None:
     _ensure_column(cur, "videos", "pushed_at", "pushed_at DATETIME AFTER summarized_at")
     _ensure_column(cur, "videos", "pushed_batches", "pushed_batches INT NOT NULL DEFAULT 0 AFTER pushed_at")
     cur.execute("UPDATE videos v JOIN bloggers b ON v.sec_uid = b.sec_uid SET v.nickname = b.nickname WHERE v.nickname IS NULL")
+    # Empty transcripts used to be marked status='summarized' with a fixed placeholder summary
+    # instead of status='error'; rows written under that old behavior would otherwise still be
+    # picked up by videos_summarized_since() and pushed to WeChat as if they were real content.
+    cur.execute(
+        "UPDATE videos SET status='error', error='转写内容为空，跳过提炼与推送', summary=NULL, summary_path=NULL "
+        "WHERE status='summarized' AND summary='（未识别到语音内容，无法提炼）'"
+    )
 
 
 def now_dt() -> datetime:
