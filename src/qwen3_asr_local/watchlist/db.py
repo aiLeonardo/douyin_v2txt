@@ -18,6 +18,13 @@ produced the summary or on push status — a video summarized earlier this week 
 successfully pushed is still returned today, as long as it's within the `since` window — so
 daily_scan.py can both rebuild the week's full digest file and retry a failed push
 automatically on the next run instead of silently losing it.
+
+`pushed_batches` tracks push progress at the level a video is actually sent at: one video's
+content can be split into several WeChat messages, and only some of those may have been
+confirmed delivered before a later batch fails. Recording just a single pushed_at flag per
+video would lose that — a retry would resend every batch from scratch, duplicating the ones
+already delivered. `pushed_batches` is the count of leading batches already confirmed; a retry
+resumes after it instead of from zero.
 """
 
 from __future__ import annotations
@@ -68,6 +75,7 @@ SCHEMA_STATEMENTS = [
         transcribed_at DATETIME,
         summarized_at DATETIME,
         pushed_at DATETIME,
+        pushed_batches INT NOT NULL DEFAULT 0,
         INDEX idx_videos_sec_uid (sec_uid),
         INDEX idx_videos_status (status),
         CONSTRAINT fk_videos_sec_uid FOREIGN KEY (sec_uid) REFERENCES bloggers(sec_uid)
@@ -94,6 +102,7 @@ def _ensure_schema_migrations(cur) -> None:
     _ensure_column(cur, "videos", "nickname", "nickname VARCHAR(255) AFTER sec_uid")
     _ensure_column(cur, "videos", "summary_path", "summary_path VARCHAR(500) AFTER summary")
     _ensure_column(cur, "videos", "pushed_at", "pushed_at DATETIME AFTER summarized_at")
+    _ensure_column(cur, "videos", "pushed_batches", "pushed_batches INT NOT NULL DEFAULT 0 AFTER pushed_at")
     cur.execute("UPDATE videos v JOIN bloggers b ON v.sec_uid = b.sec_uid SET v.nickname = b.nickname WHERE v.nickname IS NULL")
 
 
@@ -209,4 +218,13 @@ def videos_summarized_since(conn, since: datetime) -> list[dict[str, Any]]:
 def mark_pushed(conn, aweme_id: str) -> None:
     with conn.cursor() as cur:
         cur.execute("UPDATE videos SET pushed_at=%s WHERE aweme_id=%s", (now_dt(), aweme_id))
+    conn.commit()
+
+
+def update_pushed_batches(conn, aweme_id: str, count: int) -> None:
+    """Record how many of a video's WeChat message batches are confirmed delivered so far,
+    so a retry after a later batch fails resumes after `count` instead of resending from
+    batch 0 and duplicating what already went through."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE videos SET pushed_batches=%s WHERE aweme_id=%s", (count, aweme_id))
     conn.commit()

@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""Push a brief daily-digest message to WeChat via gowechat_bot's local goapi.
+"""Push one video's full digest content to WeChat via gowechat_bot's local goapi.
 
 Talks to `weixinbot goapi -d` (a separate project, ~/Documents/mycodes/gowechat_bot) at
 config.WECHAT_PUSH_URL — that process must already be running (see its own README); this
 module never starts/stops it. Verified against the real endpoint: POST returns
 `{"code":0,"message":"success","data":{"messageId":"..."}}` on success.
 
-The message is deliberately brief (just each video's "一句话总结" line, not the full
-bullet points) — the full digest stays in videos/digest/<date>.md, this is a notification
-on top of it, not a duplicate of it. Any failure here (goapi not running, session expired,
-target never messaged the bot) is caught and printed, never raised — daily_scan.py's other
-stages must not fail just because the push notification couldn't be delivered.
+Pushed per video, not batched — each video is its own WeChat message (or messages), sent and
+marked pushed independently, so one video's failure never blocks or hides another's. WeChat
+(phone) and videos/digest/<date>.md (PC) are independent surfaces — the push carries the
+video's own full summary, never a pointer back to the PC-side file. When a single video's
+content would exceed MAX_MESSAGE_CHARS it's split into several messages sent in sequence,
+never truncated. Any failure here (goapi not running, session expired, target never messaged
+the bot) is caught and printed, never raised — daily_scan.py's other stages must not fail just
+because a push notification couldn't be delivered.
+
+Recording is per-batch, not per-video: push_video()'s `already_sent` skips batches a previous
+run already confirmed delivered, and its return value is the new cumulative confirmed count —
+so a video whose 3-message push fails on batch 2 doesn't get batch 1 resent (and duplicated in
+the user's WeChat) on the next retry.
 """
 
 from __future__ import annotations
@@ -24,43 +32,36 @@ from ..config import WECHAT_ACCOUNT, WECHAT_PUSH_URL, WECHAT_TO
 MAX_MESSAGE_CHARS = 2000
 
 
-def _first_line_summary(summary: str) -> str:
-    """Pull just the "一句话总结：..." line out of a summarize.py summary, falling back to
-    the summary's own first line when the expected template line isn't there."""
-    for line in summary.splitlines():
-        line = line.strip()
-        if line.startswith("一句话总结"):
-            return line.split("：", 1)[-1].split(":", 1)[-1].strip()
-    stripped = summary.strip()
-    return stripped.splitlines()[0] if stripped else ""
+def _pack_lines_into_batches(header: str, lines: list[str]) -> list[str]:
+    """Greedily pack lines into as-few batches as fit under MAX_MESSAGE_CHARS, splitting only
+    at line boundaries so a long summary's bullet points never get cut mid-sentence."""
+    budget = MAX_MESSAGE_CHARS - len(header) - 20  # room for the "（i/n）" suffix + blank line
+    batches: list[list[str]] = [[]]
+    length = 0
+    for line in lines:
+        line_len = len(line) + 1
+        if length + line_len > budget and batches[-1]:
+            batches.append([])
+            length = 0
+        batches[-1].append(line)
+        length += line_len
+
+    total = len(batches)
+    return [
+        "\n".join([header + (f"（{i}/{total}）" if total > 1 else ""), ""] + batch).strip()
+        for i, batch in enumerate(batches, start=1)
+    ]
 
 
-def build_brief_message(entries: list[dict[str, Any]], digest_path: str) -> str:
-    """digest_path must already be project-relative (daily_scan.to_stored_path()) — the pushed
-    message must never leak this machine's absolute filesystem layout."""
-    by_category: dict[str, list[dict[str, Any]]] = {}
-    for entry in entries:
-        by_category.setdefault(entry["category"], []).append(entry)
-
-    lines = [f"[qwen3-asr-local] 关注博主更新（共 {len(entries)} 条）", ""]
-    for category, items in sorted(by_category.items(), key=lambda kv: -len(kv[1])):
-        lines.append(f"【{category}】({len(items)})")
-        for item in items:
-            gist = _first_line_summary(item["summary"])
-            lines.append(f"- {item['nickname']}：{gist}")
-        lines.append("")
-    lines.append(f"完整详情见 {digest_path}")
-    message = "\n".join(lines).strip()
-    if len(message) > MAX_MESSAGE_CHARS:
-        message = message[:MAX_MESSAGE_CHARS].rstrip() + f"\n…（内容过长已截断，完整详情见 {digest_path}）"
-    return message
+def build_video_message_batches(entry: dict[str, Any]) -> list[str]:
+    title = (entry.get("title") or "").strip() or "(无标题)"
+    header = f"[qwen3-asr-local] {entry['nickname']}（{entry['category']}）"
+    lines = [title, entry["video_url"], ""]
+    lines.extend(entry["summary"].strip().splitlines())
+    return _pack_lines_into_batches(header, lines)
 
 
-def push_digest(entries: list[dict[str, Any]], digest_path: str) -> bool:
-    """Push a brief summary to WeChat. Returns True on confirmed delivery."""
-    if not entries:
-        return False
-    message = build_brief_message(entries, digest_path)
+def _send_message(message: str) -> bool:
     try:
         response = httpx.post(
             WECHAT_PUSH_URL,
@@ -69,10 +70,24 @@ def push_digest(entries: list[dict[str, Any]], digest_path: str) -> bool:
         )
         response.raise_for_status()
         payload = response.json()
+        if payload.get("code") != 0:
+            print(f"  微信推送失败: {payload.get('message')}")
+            return False
     except Exception as error:
         print(f"  微信推送失败: {error}")
         return False
-    if payload.get("code") != 0:
-        print(f"  微信推送失败: {payload.get('message')}")
-        return False
     return True
+
+
+def push_video(entry: dict[str, Any], *, already_sent: int = 0) -> int:
+    """Send one video's not-yet-confirmed WeChat message batches, skipping the leading
+    `already_sent` batches a previous run already confirmed delivered. Returns the new
+    cumulative count of confirmed batches — equal to the video's total batch count only when
+    every batch was sent successfully this call, less than that if one failed partway."""
+    batches = build_video_message_batches(entry)
+    sent = already_sent
+    for message in batches[already_sent:]:
+        if not _send_message(message):
+            return sent
+        sent += 1
+    return sent

@@ -8,20 +8,14 @@ machine, not network egress to a third-party site.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import httpx
-import yaml
 
 from ..config import LLM_API_KEY as DEFAULT_API_KEY
 from ..config import LLM_BASE_URL as DEFAULT_BASE_URL
-from ..config import PROJECT_DIR
 
 # Skip models that aren't general-purpose chat/instruct models (e.g. this project's own
 # ASR/OCR models served from the same oMLX instance) when auto-picking a default.
 NON_CHAT_MODEL_HINTS = ("asr", "ocr")
-
-DEFAULT_CATEGORY_FOCUS_FILE = PROJECT_DIR / "config" / "category_focus.yaml"
 
 SYSTEM_PROMPT = (
     "你是一个中文短视频内容提炼助手。输入是一段抖音视频的转写文本（可能带语音识别噪音或口语化表达），"
@@ -41,11 +35,6 @@ def pick_default_model(base_url: str, api_key: str, *, timeout: float = 10.0) ->
         if not any(hint in model_id.lower() for hint in NON_CHAT_MODEL_HINTS):
             return model_id
     return models[0]["id"]
-
-
-def load_category_focus(path: Path) -> dict[str, str]:
-    """Load the category -> summarization-focus map (must include a "default" key)."""
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 def summarize_transcript(
