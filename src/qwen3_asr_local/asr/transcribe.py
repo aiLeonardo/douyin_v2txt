@@ -279,6 +279,43 @@ def _build_char_time_maps(
     return char_time_maps
 
 
+_SENTENCE_END_CHARS = "。！？!?…"
+
+
+def _split_into_sentences(text: str) -> list[tuple[int, int]]:
+    """Split text into sentence-like (char_start, char_end) spans at sentence-ending
+    punctuation, keeping the punctuation as part of the preceding sentence."""
+    spans = []
+    start = 0
+    for index, char in enumerate(text):
+        if char in _SENTENCE_END_CHARS:
+            spans.append((start, index + 1))
+            start = index + 1
+    if start < len(text):
+        spans.append((start, len(text)))
+    return spans
+
+
+def _sentence_windows_from_char_map(
+    text: str, char_time_map: list[tuple[int, int, float, float]]
+) -> list[tuple[float, float]]:
+    """Derive one time window per sentence in text from a forced-aligner char->time map,
+    on the assumption that a normal video's burned-in captions track its speech — a caption
+    is expected to be on screen for roughly the duration of the sentence it captions, not at
+    arbitrary fixed ticks across the whole ASR segment. A sentence with no aligned characters
+    (a gap in the aligner's own output) is dropped rather than guessed at with a proportional
+    estimate here — transcribe_source()'s window-building loop already falls back to a single
+    whole-segment window when no sentence windows come out of this at all.
+    """
+    windows = []
+    for char_start, char_end in _split_into_sentences(text):
+        covering = [(t0, t1) for cs, ce, t0, t1 in char_time_map if cs < char_end and ce > char_start]
+        if not covering:
+            continue
+        windows.append((min(t0 for t0, _ in covering), max(t1 for _, t1 in covering)))
+    return windows
+
+
 def fuse_asr_with_ocr(
     record: dict[str, Any],
     ocr_segments: list[subtitle_ocr.OcrSegment],
@@ -426,9 +463,12 @@ def transcribe_source(
     For video sources, also runs burned-in subtitle OCR (unless ocr=False or it fails) and
     overlays it onto conflicting ASR segments per fuse_asr_with_ocr(); OCR failure never
     aborts transcription, it just leaves the ASR-only result in place. get_aligner_model, if
-    given, is called lazily (only once OCR segments actually exist) to load the forced-aligner
-    model that gives fuse_asr_with_ocr() a precise char->time map instead of its cruder
-    time-proportional fallback; aligner failure degrades the same way OCR failure does.
+    given, is now called eagerly — as soon as ASR found any speech at all, not gated on OCR
+    already having found captions — because its char->time map now also decides *where* OCR
+    samples frames (via _sentence_windows_from_char_map()), not just how fuse_asr_with_ocr()
+    anchors a match afterward; the two uses share one alignment pass instead of two. Aligner
+    failure degrades to whole-ASR-segment windows (still narrower than the old whole-video
+    scan) the same way OCR failure degrades to an ASR-only result.
     """
     started = time.perf_counter()
     with audio_input(source) as model_input:
@@ -443,26 +483,45 @@ def transcribe_source(
         record = result_to_dict(result, source, model_name, elapsed)
 
         if ocr and source.suffix.lower() in VIDEO_EXTENSIONS:
-            try:
-                ocr_segments = subtitle_ocr.extract_ocr_segments(
-                    source,
-                    cache_dir=cache_dir or DEFAULT_CACHE_DIR,
-                    frame_interval=ocr_frame_interval,
-                    diff_threshold=ocr_diff_threshold,
-                    server_port=ocr_server_port,
-                    model=ocr_model,
-                )
-            except RuntimeError as error:
-                print(f"  画面字幕 OCR 跳过（{error}），保留纯 ASR 结果。", file=sys.stderr)
-                ocr_segments = []
-            if ocr_segments:
+            speech_indices = [
+                index for index, segment in enumerate(record["segments"])
+                if segment.get("start") is not None and segment.get("end") is not None
+                and _normalized_text(str(segment.get("text", "")))
+            ]
+            if not speech_indices:
+                print("  ASR 未检测到语音，跳过画面字幕 OCR。", file=sys.stderr)
+                ocr_segments, char_time_maps = [], None
+            else:
                 char_time_maps = None
                 if get_aligner_model is not None:
                     try:
                         char_time_maps = _build_char_time_maps(get_aligner_model(), model_input, record["segments"])
                     except Exception as error:
-                        print(f"  字级对齐跳过（{error}），OCR 校验退回时间比例估算。", file=sys.stderr)
+                        print(f"  字级对齐跳过（{error}），OCR 抽帧退回整段窗口。", file=sys.stderr)
                         char_time_maps = None
+
+                speech_windows = []
+                for index in speech_indices:
+                    segment = record["segments"][index]
+                    char_map = char_time_maps.get(index) if char_time_maps else None
+                    sentence_windows = _sentence_windows_from_char_map(str(segment["text"]), char_map) if char_map else []
+                    speech_windows.extend(sentence_windows or [(segment["start"], segment["end"])])
+
+                try:
+                    ocr_segments = subtitle_ocr.extract_ocr_segments(
+                        source,
+                        cache_dir=cache_dir or DEFAULT_CACHE_DIR,
+                        frame_interval=ocr_frame_interval,
+                        diff_threshold=ocr_diff_threshold,
+                        server_port=ocr_server_port,
+                        model=ocr_model,
+                        speech_windows=speech_windows,
+                    )
+                except RuntimeError as error:
+                    print(f"  画面字幕 OCR 跳过（{error}），保留纯 ASR 结果。", file=sys.stderr)
+                    ocr_segments = []
+
+            if ocr_segments:
                 record, diagnostics = fuse_asr_with_ocr(record, ocr_segments, char_time_maps)
                 if diagnostics_dir is not None:
                     write_diagnostics(diagnostics_dir, source, diagnostics)

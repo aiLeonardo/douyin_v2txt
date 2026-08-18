@@ -45,6 +45,11 @@ DEFAULT_OCR_MODEL = "mlx-community/PaddleOCR-VL-1.5-bf16"
 DEFAULT_SERVER_PORT = 8642
 DEFAULT_FRAME_INTERVAL = 1.0
 DEFAULT_DIFF_THRESHOLD = 8.0
+# Widens each speech/sentence window before it's used to restrict frame extraction, to absorb
+# a caption not landing at the exact instant the aligner measured its speech as starting/ending
+# — a normal video's audio and burned-in captions are assumed synced, but not to the millisecond
+# (edit/encode slop, or a caption held slightly past the last word of its sentence).
+DEFAULT_WINDOW_PADDING = 0.5
 # A whole-frame pixel diff is a weak proxy for "did the caption change": on talking-head
 # footage, face/background motion can mask a real caption change for many consecutive
 # sampled frames in a row (observed: a 12s blind gap on a real captioned clip, during
@@ -73,7 +78,9 @@ _DEVICE_METADATA_PATTERNS = [
     re.compile(r"\d{1,3}\.\d{4,}\s+\d{1,3}\.\d{4,}"),  # GPS coordinate pair, e.g. "5.689890 30.780878"
     re.compile(r"REC\s*\d{2}:\d{2}:\d{2}"),  # dashcam recorder timer, e.g. "REC 00:10:15"
     re.compile(r"列号[:：]"),  # dashcam device serial number prefix
-    re.compile(r"\d+(?:\.\d+)?\s*[GMT]B\b"),  # storage size, e.g. "3.3 GB"
+    # Storage size, e.g. "3.3 GB" — decimal only (a device's remaining-storage readout), not
+    # whole-number capacity specs like "128GB"/"1TB" a legitimate caption could plausibly say.
+    re.compile(r"\d+\.\d+\s*[GMT]B\b"),
 ]
 
 
@@ -124,62 +131,94 @@ def _probe_duration(video_path: Path) -> float:
     return float(result.stdout.strip())
 
 
+def _merge_windows(windows: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Merge overlapping/adjacent (start, end) ranges into a sorted, disjoint list."""
+    merged: list[tuple[float, float]] = []
+    for start, end in sorted(windows):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _ffmpeg_extract(ffmpeg: str, video_path: Path, pattern: Path, interval: float, seek: float | None, duration: float | None) -> None:
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    if seek:
+        cmd += ["-ss", str(seek)]
+    cmd += ["-i", str(video_path)]
+    if duration is not None:
+        cmd += ["-t", str(duration)]
+    cmd += ["-vf", f"fps=1/{interval}", "-q:v", "2", str(pattern)]
+    try:
+        subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"ffmpeg could not extract frames from {video_path}") from error
+
+
 def _extract_candidate_frames(
     video_path: Path,
     frame_dir: Path,
     interval: float,
     diff_threshold: float,
+    video_duration: float,
     max_skip_frames: int = DEFAULT_MAX_SKIP_FRAMES,
-) -> list[tuple[float, Path]]:
-    """Sample frames at a fixed interval and keep only those that changed from the last kept frame."""
+    windows: list[tuple[float, float]] | None = None,
+) -> list[tuple[float, Path, float]]:
+    """Sample frames at a fixed interval and keep only those that changed from the last kept
+    frame. windows, when given (already merged into disjoint, ascending (start, end) ranges),
+    restricts ffmpeg to decoding only those time ranges — one ffmpeg call per window, using
+    input-level seeking (-ss before -i) — instead of decoding the whole video and discarding
+    frames outside the windows afterward. Each returned candidate carries the end of the
+    window it was sampled from (video_duration itself when windows is None) — the last
+    real timestamp for which "no change since this frame" can be assumed, since nothing was
+    sampled past it. Callers use this to cap how far a persisted on-screen text block's
+    inferred end time can be stretched, so a gap between two disjoint windows (unsampled,
+    and possibly many seconds long) is never silently treated as "still the same caption"."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise RuntimeError("ffmpeg is required for subtitle OCR but was not found.")
 
     frame_dir.mkdir(parents=True, exist_ok=True)
-    pattern = frame_dir / "frame_%06d.jpg"
-    try:
-        subprocess.run(
-            [
-                ffmpeg,
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                str(video_path),
-                "-vf",
-                f"fps=1/{interval}",
-                "-q:v",
-                "2",
-                str(pattern),
-            ],
-            check=True,
-        )
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"ffmpeg could not extract frames from {video_path}") from error
 
     from PIL import Image
     import numpy as np
 
-    frame_paths = sorted(frame_dir.glob("frame_*.jpg"))
-    candidates: list[tuple[float, Path]] = []
-    previous_thumbnail = None
-    skipped_since_keep = 0
-    for index, frame_path in enumerate(frame_paths):
-        timestamp = index * interval
-        with Image.open(frame_path) as image:
-            thumbnail = np.asarray(image.convert("L").resize((64, 36)), dtype=np.float32)
-        changed = previous_thumbnail is None or float(np.abs(thumbnail - previous_thumbnail).mean()) >= diff_threshold
-        forced = skipped_since_keep >= max_skip_frames
-        if changed or forced:
-            candidates.append((timestamp, frame_path))
-            previous_thumbnail = thumbnail
-            skipped_since_keep = 0
-        else:
-            skipped_since_keep += 1
-            frame_path.unlink(missing_ok=True)
+    candidates: list[tuple[float, Path, float]] = []
+
+    def _consume(frame_paths: list[Path], base_timestamp: float, window_end: float) -> None:
+        nonlocal candidates
+        previous_thumbnail = None
+        skipped_since_keep = 0
+        for index, frame_path in enumerate(frame_paths):
+            timestamp = base_timestamp + index * interval
+            with Image.open(frame_path) as image:
+                thumbnail = np.asarray(image.convert("L").resize((64, 36)), dtype=np.float32)
+            changed = previous_thumbnail is None or float(np.abs(thumbnail - previous_thumbnail).mean()) >= diff_threshold
+            forced = skipped_since_keep >= max_skip_frames
+            if changed or forced:
+                candidates.append((timestamp, frame_path, window_end))
+                previous_thumbnail = thumbnail
+                skipped_since_keep = 0
+            else:
+                skipped_since_keep += 1
+                frame_path.unlink(missing_ok=True)
+
+    if windows is None:
+        pattern = frame_dir / "frame_%06d.jpg"
+        _ffmpeg_extract(ffmpeg, video_path, pattern, interval, seek=None, duration=None)
+        _consume(sorted(frame_dir.glob("frame_*.jpg")), 0.0, video_duration)
+        return candidates
+
+    # Each window gets its own subdirectory and its own diff-continuity reset — a gap between
+    # windows means we have no frame data spanning it, so the first frame of a re-entered
+    # window is always kept rather than diffed against visual state from before the gap.
+    for window_index, (start, end) in enumerate(windows):
+        window_dir = frame_dir / f"w{window_index}"
+        window_dir.mkdir(parents=True, exist_ok=True)
+        pattern = window_dir / "frame_%06d.jpg"
+        _ffmpeg_extract(ffmpeg, video_path, pattern, interval, seek=start or None, duration=end - start)
+        _consume(sorted(window_dir.glob("frame_*.jpg")), start, end)
     return candidates
 
 
@@ -228,11 +267,11 @@ def _mlx_vlm_server(model: str, port: int) -> Iterator[str]:
 
 
 def _run_ocr_on_frames(
-    candidates: list[tuple[float, Path]],
+    candidates: list[tuple[float, Path, float]],
     *,
     server_url: str,
     model_name: str,
-) -> list[tuple[float, list[tuple[str, str]]]]:
+) -> list[tuple[float, float, list[tuple[str, str]]]]:
     from paddleocr import PaddleOCRVL
 
     pipeline = PaddleOCRVL(
@@ -242,8 +281,8 @@ def _run_ocr_on_frames(
         vl_rec_api_model_name=model_name,
     )
     try:
-        frame_blocks: list[tuple[float, list[tuple[str, str]]]] = []
-        for timestamp, frame_path in candidates:
+        frame_blocks: list[tuple[float, float, list[tuple[str, str]]]] = []
+        for timestamp, frame_path, window_end in candidates:
             try:
                 results = pipeline.predict(str(frame_path), temperature=0.0, repetition_penalty=1.0)
             except Exception as error:
@@ -254,28 +293,33 @@ def _run_ocr_on_frames(
                     text = block.content.strip()
                     if block.label in SUBTITLE_LABELS and text and not _is_device_metadata_text(text):
                         blocks.append((block.label, text))
-            frame_blocks.append((timestamp, blocks))
+            frame_blocks.append((timestamp, window_end, blocks))
         return frame_blocks
     finally:
         pipeline.close()
 
 
 def _merge_segments(
-    frame_blocks: list[tuple[float, list[tuple[str, str]]]],
-    video_duration: float,
+    frame_blocks: list[tuple[float, float, list[tuple[str, str]]]],
 ) -> list[OcrSegment]:
     """Turn per-frame OCR blocks into continuous segments.
 
-    Frames between two sampled candidates were skipped because the screen didn't change,
-    so a block is assumed to persist until the next sampled frame (or the video's end).
+    Frames between two sampled candidates were skipped because the screen didn't change, so a
+    block is assumed to persist until the next sampled frame — capped at the end of the window
+    that frame was sampled from, since windowed extraction leaves real, unsampled gaps between
+    disjoint speech windows: nothing proves a block still on screen at the last frame of one
+    window survived all the way to the first frame of the next, potentially many seconds later.
     """
     if not frame_blocks:
         return []
-    boundaries = [timestamp for timestamp, _ in frame_blocks[1:]] + [video_duration]
+    boundaries = [
+        min(next_timestamp, window_end)
+        for (_, window_end, _), (next_timestamp, _, _) in zip(frame_blocks, frame_blocks[1:])
+    ] + [frame_blocks[-1][1]]
 
     active: dict[tuple[str, str], dict] = {}
     finished: list[OcrSegment] = []
-    for (timestamp, blocks), window_end in zip(frame_blocks, boundaries):
+    for (timestamp, _own_window_end, blocks), window_end in zip(frame_blocks, boundaries):
         current_keys = set()
         for label, text in blocks:
             key = (label, _normalize(text))
@@ -311,22 +355,45 @@ def extract_ocr_segments(
     diff_threshold: float = DEFAULT_DIFF_THRESHOLD,
     server_port: int = DEFAULT_SERVER_PORT,
     model: str = DEFAULT_OCR_MODEL,
+    speech_windows: list[tuple[float, float]] | None = None,
+    window_padding: float = DEFAULT_WINDOW_PADDING,
 ) -> list[OcrSegment]:
     """Run the full burned-in subtitle OCR pipeline for one video and return time-ordered segments.
+
+    speech_windows, when given, restricts ffmpeg itself to decoding only these (start, end)
+    ranges — the sentence/segment windows that actually contain detected speech, widened by
+    window_padding on each side to absorb a caption not landing at the exact instant the
+    aligner measured its speech as starting/ending, then merged into disjoint ranges.
+    fuse_asr_with_ocr() never attaches OCR text to an ASR segment with no detected speech, so
+    any frame outside every window is guaranteed to be discarded downstream regardless —
+    restricting extraction to these ranges up front saves both the OCR inference cost and the
+    ffmpeg decode/IO cost for the discarded time. An empty (non-None) list means ASR found no
+    speech anywhere in the video, so OCR is skipped before any frame extraction happens.
 
     Raises RuntimeError on any failure (missing ffmpeg/ffprobe, server startup failure,
     inference error); callers should catch this and fall back to ASR-only transcription.
     """
+    if speech_windows is not None and not speech_windows:
+        return []
     video_duration = _probe_duration(video_path)
+    windows = None
+    if speech_windows is not None:
+        padded = [
+            (max(0.0, start - window_padding), min(video_duration, end + window_padding))
+            for start, end in speech_windows
+        ]
+        windows = _merge_windows(padded)
     frame_dir = cache_dir / "ocr_frames" / video_path.stem
     if frame_dir.exists():
         shutil.rmtree(frame_dir)
     try:
-        candidates = _extract_candidate_frames(video_path, frame_dir, frame_interval, diff_threshold)
+        candidates = _extract_candidate_frames(
+            video_path, frame_dir, frame_interval, diff_threshold, video_duration, windows=windows,
+        )
         if not candidates:
             return []
         with _mlx_vlm_server(model, server_port) as server_url:
             frame_blocks = _run_ocr_on_frames(candidates, server_url=server_url, model_name=model)
     finally:
         shutil.rmtree(frame_dir, ignore_errors=True)
-    return _merge_segments(frame_blocks, video_duration)
+    return _merge_segments(frame_blocks)
