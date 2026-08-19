@@ -114,7 +114,7 @@ def _start_run_log() -> tuple[Path, Any, Any]:
     sole record of a run."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"scan_{datetime.now():%Y%m%d_%H%M%S}.log"
-    log_file = log_path.open("a", encoding="utf-8")
+    log_file = log_path.open("a", encoding="utf-8", buffering=1)
     original_stdout, original_stderr = sys.stdout, sys.stderr
     sys.stdout = _TimestampedWriter(log_file)
     sys.stderr = _TimestampedWriter(log_file)
