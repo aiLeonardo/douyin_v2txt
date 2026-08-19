@@ -84,34 +84,40 @@ DEFAULT_CHUNK_DURATION = 1200.0
 LOG_DIR = PROJECT_DIR / "logs"
 
 
-class _Tee:
-    """Mirror writes to multiple streams — used to send every print() both to the
-    terminal (unchanged UX) and to a persistent per-run log file."""
+class _TimestampedWriter:
+    """Prefixes every line written to the wrapped stream with a timestamp — the log file
+    records when each stage/video actually happened, not just run start/end."""
 
-    def __init__(self, *streams: Any) -> None:
-        self._streams = streams
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._at_line_start = True
 
     def write(self, data: str) -> int:
-        for stream in self._streams:
-            stream.write(data)
-            stream.flush()
+        if not data:
+            return 0
+        chunks = []
+        for line in data.splitlines(keepends=True):
+            if self._at_line_start:
+                chunks.append(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] ")
+            chunks.append(line)
+            self._at_line_start = line.endswith("\n")
+        self._stream.write("".join(chunks))
         return len(data)
 
     def flush(self) -> None:
-        for stream in self._streams:
-            stream.flush()
+        self._stream.flush()
 
 
 def _start_run_log() -> tuple[Path, Any, Any]:
-    """Tee stdout/stderr to a timestamped file under logs/ so a run launched by hand
-    (this project has no scheduler/launchd wrapper capturing output on its behalf) still
-    leaves a trace to debug weeks later if it silently stops working or crashes."""
+    """Redirect stdout/stderr to a timestamped file under logs/ — nothing is echoed to the
+    terminal, since start.sh always launches this in the background and the log file is the
+    sole record of a run."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"scan_{datetime.now():%Y%m%d_%H%M%S}.log"
     log_file = log_path.open("a", encoding="utf-8")
     original_stdout, original_stderr = sys.stdout, sys.stderr
-    sys.stdout = _Tee(original_stdout, log_file)
-    sys.stderr = _Tee(original_stderr, log_file)
+    sys.stdout = _TimestampedWriter(log_file)
+    sys.stderr = _TimestampedWriter(log_file)
     return log_path, original_stdout, original_stderr
 
 
@@ -399,10 +405,10 @@ def main() -> int:
     # 参数都会被 argparse 拒绝。
     argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     log_path, original_stdout, original_stderr = _start_run_log()
-    print(f"[开始] {datetime.now():%Y-%m-%d %H:%M:%S} → 日志 {log_path}")
+    print(f"[开始] → 日志 {log_path}")
     try:
         exit_code = _run()
-        print(f"[结束] {datetime.now():%Y-%m-%d %H:%M:%S}，exit_code={exit_code}")
+        print(f"[结束] exit_code={exit_code}")
         return exit_code
     except Exception:
         # An exception here means every per-item try/except inside _run() was bypassed —
