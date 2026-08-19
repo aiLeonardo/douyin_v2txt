@@ -65,7 +65,7 @@ def _pack_lines_into_batches(header: str, lines: list[str]) -> list[str]:
 
 def build_video_message_batches(entry: dict[str, Any]) -> list[str]:
     title = (entry.get("title") or "").strip() or "(无标题)"
-    header = f"[qwen3-asr-local] {entry['nickname']}（{entry['category']}）"
+    header = f"[qwen3-asr-local] {entry['nickname']}"
     lines = [title, entry["video_url"], ""]
     lines.extend(entry["summary"].strip().splitlines())
     return _pack_lines_into_batches(header, lines)

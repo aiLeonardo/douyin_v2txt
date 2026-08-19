@@ -1,18 +1,32 @@
 #!/usr/bin/env python3
 """Seed db.py's `bloggers` table from the account's live following list.
 
-Only accounts present in the category map (default config/watchlist_categories.yaml —
-gitignored, a personal watchlist grouped by category, each blogger an { id, nickname,
-excluded? } entry keyed by sec_uid) are seeded; everyone else in the following list, and
-any entry marked `excluded: true`, is skipped. Re-running is idempotent (upsert by sec_uid)
-and picks up nickname changes. Called by daily_scan.py as the first stage of the single
-`qwen3-asr` pipeline; not a standalone CLI.
+Membership is derived fresh from the live following list on every run — every account
+currently followed is watched, except sec_uids listed in config/watchlist_exclude.yaml (a
+personal blocklist, gitignored, hand-maintained — flat list of { id, nickname } entries;
+nickname is a human-readable label for finding entries in the file, not authoritative — the
+real nickname is re-synced into MySQL bloggers.nickname on every run regardless; the runtime
+reads this file to skip a blogger before ever pulling its video list, not just before scanning).
+Because membership is recomputed from the live list instead of a hand-maintained allowlist,
+unfollowing an account in the app removes it from the active watchlist starting the very next
+run without editing this file. Re-running is idempotent (upsert by sec_uid) and picks up
+nickname changes.
+
+Every run also overwrites config/watchlist_all.yaml in full with the complete live following
+list (id + nickname, unfiltered — includes currently-excluded accounts too) — a
+code-writes-only, human-reads-only snapshot with nothing for the runtime to consume; it exists
+purely so a human editing watchlist_exclude.yaml has somewhere to look up a blogger's sec_uid
+instead of guessing.
+
+Called by daily_scan.py as the first stage of the single `qwen3-asr` pipeline; not a standalone
+CLI.
 """
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -21,61 +35,70 @@ from ..douyin import list_following
 from ..douyin.cookies import load_cookies
 from . import db
 
-DEFAULT_CATEGORIES_FILE = PROJECT_DIR / "config" / "watchlist_categories.yaml"
+DEFAULT_EXCLUDE_FILE = PROJECT_DIR / "config" / "watchlist_exclude.yaml"
+DEFAULT_ALL_FILE = PROJECT_DIR / "config" / "watchlist_all.yaml"
 
 
-def load_category_map(path: Path) -> dict[str, str]:
-    """Load sec_uid -> category from watchlist_categories.yaml. Degrades gracefully at the
-    entry level, not just the whole-file level: a malformed individual entry (not a mapping,
-    or missing `id`) is skipped with a warning rather than crashing the whole run, and a
-    sec_uid accidentally listed under two categories keeps whichever category it was first
-    seen under, with a warning naming the collision — silently letting the later one win would
-    hide a likely copy-paste mistake in a gitignored, hand-edited file."""
+def load_excluded_ids(path: Path) -> set[str]:
+    """Load the excluded sec_uid set from watchlist_exclude.yaml. A missing file means no
+    exclusions rather than a hard failure — nothing downstream depends on this file existing,
+    since watchlist membership itself comes from the live following list."""
     if not path.exists():
-        raise FileNotFoundError(f"分类映射文件不存在: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    if not isinstance(raw, dict):
-        raise ValueError(f"{path} 顶层必须是「分类 -> 条目列表」的映射，实际为 {type(raw).__name__}")
-    category_map: dict[str, str] = {}
-    for category, entries in raw.items():
-        for entry in entries or []:
-            if not isinstance(entry, dict) or "id" not in entry:
-                print(f"  跳过分类 {category!r} 下的无效条目: {entry!r}", file=sys.stderr)
-                continue
-            if entry.get("excluded"):
-                continue
-            sec_uid = entry["id"]
-            if sec_uid in category_map and category_map[sec_uid] != category:
-                print(
-                    f"  警告: sec_uid {sec_uid} 同时出现在分类 {category_map[sec_uid]!r} 和 {category!r} 下，"
-                    f"保留 {category_map[sec_uid]!r}",
-                    file=sys.stderr,
-                )
-                continue
-            category_map[sec_uid] = category
-    return category_map
+        return set()
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or []
+    if not isinstance(raw, list):
+        raise ValueError(f"{path} 顶层必须是排除条目列表，实际为 {type(raw).__name__}")
+    excluded: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict) or "id" not in entry:
+            print(f"  跳过无效的排除条目: {entry!r}", file=sys.stderr)
+            continue
+        excluded.add(entry["id"])
+    return excluded
 
 
-def seed_bloggers(conn, *, cookie_path: Path, category_map: dict[str, str], proxy: str | None) -> tuple[int, int]:
-    """Seed `bloggers` from the live following list. Returns (seeded, total_in_category_map).
+def _write_all_snapshot(path: Path, users: list[dict[str, Any]]) -> None:
+    """Overwrite watchlist_all.yaml in full with every currently-followed account (id +
+    nickname), sorted by nickname for easy scanning. Purely a human-lookup aid — the runtime
+    never reads this file back."""
+    entries = [
+        {"id": user["sec_uid"], "nickname": user.get("nickname", "")}
+        for user in sorted(users, key=lambda u: u.get("nickname") or "")
+    ]
+    header = (
+        "# 实时关注列表快照：每次运行整份重写，不要手工编辑（改了也会被下次运行覆盖）。\n"
+        "# 仅供人工查阅——要把某个博主加进 watchlist_exclude.yaml 时，来这里找它的 id。\n"
+        "# 代码本身从不读取这个文件。\n"
+    )
+    path.write_text(header + yaml.safe_dump(entries, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
-    Takes an already-loaded category_map rather than a file path — the caller (daily_scan.py's
-    _run()) also needs this same map to derive active_sec_uids, so it loads
-    watchlist_categories.yaml once via load_category_map() and passes the result in here,
-    instead of this function re-reading and re-parsing the file itself."""
+
+def seed_bloggers(conn, *, cookie_path: Path, excluded_ids: set[str], proxy: str | None) -> set[str]:
+    """Sync `bloggers` from the live following list. Every followed account not in
+    excluded_ids gets upserted (added if new, refreshed if nickname changed); returns the set
+    of sec_uids seeded this run. The caller passes this straight through to the scan stage as
+    active_sec_uids, so an account unfollowed in the app (no longer in the live list) or newly
+    added to the exclude file simply drops out of this returned set and stops being scanned —
+    its DB row from earlier runs is left in place (bloggers/videos rows are never deleted), it
+    just stops being active. Also refreshes watchlist_all.yaml with the complete unfiltered live
+    list (see _write_all_snapshot()) — a human lookup aid, not something this pipeline reads."""
     cookies = load_cookies(cookie_path)
     user_id, sec_user_id = list_following.fetch_self_ids(cookies, proxy=proxy)
-    seeded = 0
+    all_users: list[dict[str, Any]] = []
+    active_sec_uids: set[str] = set()
     for user in list_following.iter_following(user_id, sec_user_id, cookies, proxy=proxy):
         sec_uid = user.get("sec_uid")
-        if not sec_uid or sec_uid not in category_map:
+        if not sec_uid:
+            continue
+        all_users.append(user)
+        if sec_uid in excluded_ids:
             continue
         db.upsert_blogger(
             conn,
             sec_uid=sec_uid,
             nickname=user.get("nickname", ""),
             unique_id=user.get("unique_id") or user.get("short_id"),
-            category=category_map[sec_uid],
         )
-        seeded += 1
-    return seeded, len(category_map)
+        active_sec_uids.add(sec_uid)
+    _write_all_snapshot(DEFAULT_ALL_FILE, all_users)
+    return active_sec_uids

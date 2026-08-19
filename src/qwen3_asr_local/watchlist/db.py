@@ -52,7 +52,6 @@ SCHEMA_STATEMENTS = [
         sec_uid VARCHAR(191) PRIMARY KEY,
         nickname VARCHAR(255) NOT NULL,
         unique_id VARCHAR(191),
-        category VARCHAR(64) NOT NULL,
         added_at DATETIME NOT NULL,
         last_scanned_at DATETIME
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
@@ -136,22 +135,22 @@ def connect(**overrides: Any) -> pymysql.connections.Connection:
     return conn
 
 
-def upsert_blogger(conn, *, sec_uid: str, nickname: str, unique_id: str | None, category: str) -> None:
+def upsert_blogger(conn, *, sec_uid: str, nickname: str, unique_id: str | None) -> None:
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO bloggers (sec_uid, nickname, unique_id, category, added_at)
-            VALUES (%s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE nickname=VALUES(nickname), unique_id=VALUES(unique_id), category=VALUES(category)
+            INSERT INTO bloggers (sec_uid, nickname, unique_id, added_at)
+            VALUES (%s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE nickname=VALUES(nickname), unique_id=VALUES(unique_id)
             """,
-            (sec_uid, nickname, unique_id, category, now_dt()),
+            (sec_uid, nickname, unique_id, now_dt()),
         )
     conn.commit()
 
 
 def list_bloggers(conn) -> list[dict[str, Any]]:
     with conn.cursor() as cur:
-        cur.execute("SELECT * FROM bloggers ORDER BY category, nickname")
+        cur.execute("SELECT * FROM bloggers ORDER BY nickname")
         return cur.fetchall()
 
 

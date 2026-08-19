@@ -6,17 +6,18 @@ touches videos still in the state that stage handles (e.g. transcribe only ever 
 status='discovered'), so a failed run naturally resumes at the right point on the next run
 without needing to be told which stage to skip:
 
-  0. seed         refresh `bloggers` from the live following list via seed_bloggers.seed_bloggers()
+  0. seed         sync `bloggers` from the live following list via seed_bloggers.seed_bloggers()
                   — an idempotent upsert, so this keeps the watchlist current on every run
-                  rather than being a separate manual prerequisite. Categorization comes from
-                  config/watchlist_categories.yaml (a personal watchlist grouped by category,
-                  each blogger an { id, nickname, excluded? } entry, gitignored); the categories
-                  actually scanned in stage 1 are further filtered by config/categories.yaml's
-                  `active` field (see load_categories_config()).
-  1. scan         for each blogger in db.py's `bloggers` table (after the categories.yaml
-                  `active` filter, then re-filtered against watchlist_categories.yaml's current
-                  non-excluded sec_uids so a blogger removed/excluded there stops being scanned
-                  even though its DB row is never deleted), page
+                  rather than being a separate manual prerequisite. Every currently-followed
+                  account is watched except sec_uids listed in config/watchlist_exclude.yaml (a
+                  personal blocklist, gitignored, flat list of { id, nickname } entries) —
+                  membership is recomputed from the live list on every run, so unfollowing an
+                  account in the app removes it from scanning starting the very next run without
+                  editing this file (see load_excluded_ids()). This stage also overwrites
+                  config/watchlist_all.yaml with the complete unfiltered live following list —
+                  a human-lookup-only snapshot for finding a blogger's sec_uid when editing the
+                  exclude file; nothing in the pipeline reads it back.
+  1. scan         for each sec_uid seed_bloggers() returned as active this run, page
                   list_user_videos.iter_user_videos() newest-first and stop at the
                   first already-known aweme_id, the first video published before this week's
                   cutoff (db.start_of_week()) — it could never pass week_digest_entries()'s
@@ -27,13 +28,14 @@ without needing to be told which stage to skip:
                   fetch_transcript.process_url() — platform subtitle when available, otherwise
                   download + Qwen3-ASR with OCR fusion. Success -> status='transcribed'.
   3. summarize    every status='transcribed' video's .txt is sent to summarize.py's local LLM
-                  call, using the per-category focus instructions in config/categories.yaml's
-                  `focus` field. Success -> status='summarized', with the summary stored in
-                  videos.summary. A video whose transcript is empty (no speech detected) is
-                  skipped outright — status='error' instead — so it's never summarized and
-                  never pushed.
+                  call — the LLM itself judges the content's nature (finance, medical, current
+                  affairs, tools, etc.) from the transcript and adapts what it extracts
+                  accordingly (see summarize.SYSTEM_PROMPT), no per-category config needed.
+                  Success -> status='summarized', with the summary stored in videos.summary. A
+                  video whose transcript is empty (no speech detected) is skipped outright —
+                  status='error' instead — so it's never summarized and never pushed.
 
-Writes a digest grouped by category to videos/digest/<week-start-date>.md — one file per
+Writes a digest grouped by blogger to videos/digest/<week-start-date>.md — one file per
 calendar week, rewritten in full on every run so it always reflects the week's current
 complete state instead of a stale per-day snapshot — then (stage 4) pushes each video's full
 content to WeChat individually via wechat_push.push_video() (one call per video, split across
@@ -68,8 +70,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from ..asr import subtitle_ocr, transcribe
 from ..config import ASR_OCR_ENABLED, DOUYIN_COOKIE_FILE, DOUYIN_OUTPUT_DIR, DOUYIN_PROXY, PROJECT_DIR
 from ..douyin import list_user_videos
@@ -81,32 +81,7 @@ from . import db, seed_bloggers, summarize, wechat_push
 DEFAULT_PER_BLOGGER_LIMIT = 20
 DEFAULT_REQUEST_DELAY = 5.0
 DEFAULT_CHUNK_DURATION = 1200.0
-DEFAULT_CATEGORIES_CONFIG_FILE = PROJECT_DIR / "config" / "categories.yaml"
 LOG_DIR = PROJECT_DIR / "logs"
-
-
-def load_categories_config(path: Path) -> dict[str, dict[str, Any]]:
-    """Load the per-category `active`/`focus` config. Unlike watchlist_categories.yaml, this
-    file has no missing-file fallback: it carries the summarize stage's `focus` text too, and
-    a run with no focus config would fail at summarize anyway — failing here is more direct.
-    Each category's value (including the `default` key) is validated here too, up front: it
-    must be a mapping with a `focus` field, since both active_categories filtering and
-    summarize_pending()'s category_focus lookup index into it unconditionally — better a clear
-    error naming the offending category here than a bare KeyError/AttributeError partway
-    through a stage."""
-    if not path.exists():
-        raise FileNotFoundError(f"分类配置文件不存在: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    if not isinstance(raw, dict):
-        raise ValueError(f"{path} 顶层必须是「分类 -> 配置」的映射，实际为 {type(raw).__name__}")
-    for category, cfg in raw.items():
-        if not isinstance(cfg, dict) or "focus" not in cfg:
-            raise ValueError(f"{path} 中分类 {category!r} 配置无效：必须是包含 focus 字段的映射，实际为 {cfg!r}")
-        if "active" in cfg and not isinstance(cfg["active"], bool):
-            raise ValueError(
-                f"{path} 中分类 {category!r} 的 active 字段必须是布尔值 true/false，实际为 {cfg['active']!r}"
-            )
-    return raw
 
 
 class _Tee:
@@ -157,14 +132,10 @@ def resolve_stored_path(stored: str) -> Path:
 
 def discover_new_videos(
     conn, cookies, *, proxy: str | None, per_blogger_limit: int, request_delay: float,
-    active_categories: list[str] | None = None, active_sec_uids: set[str] | None = None,
+    active_sec_uids: set[str],
 ) -> int:
-    bloggers = db.list_bloggers(conn)
-    if active_categories is not None:
-        bloggers = [b for b in bloggers if b["category"] in active_categories]
-    if active_sec_uids is not None:
-        bloggers = [b for b in bloggers if b["sec_uid"] in active_sec_uids]
-    print(f"[扫描] {len(bloggers)} 位博主" + (f"（已按分类名单过滤为 {active_categories}）" if active_categories is not None else ""))
+    bloggers = [b for b in db.list_bloggers(conn) if b["sec_uid"] in active_sec_uids]
+    print(f"[扫描] {len(bloggers)} 位博主")
     week_cutoff_ts = db.start_of_week().timestamp()
     total_new = 0
     for blogger in bloggers:
@@ -249,12 +220,11 @@ def write_summary_file(output_dir: Path, aweme_id: str, summary: str) -> str:
 
 
 def summarize_pending(
-    conn, output_dir: Path, *, base_url: str, api_key: str, model: str, categories_config: dict[str, dict[str, Any]],
+    conn, output_dir: Path, *, base_url: str, api_key: str, model: str,
 ) -> None:
     pending = db.videos_by_status(conn, "transcribed")
     print(f"[提炼] 待处理 {len(pending)} 条（模型: {model}）")
     bloggers = {row["sec_uid"]: row for row in db.list_bloggers(conn)}
-    category_focus = {category: cfg["focus"] for category, cfg in categories_config.items()}
     for row in pending:
         aweme_id = row["aweme_id"]
         txt_path = resolve_stored_path(row["txt_path"]) if row["txt_path"] else None
@@ -277,8 +247,7 @@ def summarize_pending(
             continue
         try:
             summary = summarize.summarize_transcript(
-                text, nickname=blogger["nickname"], category=blogger["category"],
-                model=model, base_url=base_url, api_key=api_key, category_focus=category_focus,
+                text, nickname=blogger["nickname"], model=model, base_url=base_url, api_key=api_key,
             )
         except Exception as error:
             print(f"  {aweme_id} error: 提炼失败: {error}", file=sys.stderr)
@@ -303,7 +272,6 @@ def week_digest_entries(conn) -> list[dict[str, Any]]:
     `pushed_batches` — how many of this video's WeChat message batches a previous run already
     confirmed delivered — so a retry resumes from there instead of resending everything."""
     week_start = db.start_of_week()
-    bloggers = {row["sec_uid"]: row for row in db.list_bloggers(conn)}
     entries = []
     for row in db.videos_summarized_since(conn, since=week_start):
         published_at = datetime.fromtimestamp(int(row["published_at"]), tz=timezone.utc).replace(tzinfo=None)
@@ -311,7 +279,7 @@ def week_digest_entries(conn) -> list[dict[str, Any]]:
             continue
         entries.append({
             "aweme_id": row["aweme_id"], "title": row["title"], "video_url": row["video_url"],
-            "nickname": row["nickname"], "category": bloggers[row["sec_uid"]]["category"],
+            "nickname": row["nickname"],
             "summary": row["summary"], "pushed": row["pushed_at"] is not None,
             "pushed_batches": row["pushed_batches"],
         })
@@ -324,17 +292,17 @@ def write_digest(entries: list[dict[str, Any]], output_dir: Path) -> Path | None
     stale the moment something changes later in the same week."""
     if not entries:
         return None
-    by_category: dict[str, list[dict[str, Any]]] = {}
+    by_nickname: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
-        by_category.setdefault(entry["category"], []).append(entry)
+        by_nickname.setdefault(entry["nickname"], []).append(entry)
 
     week_start = db.start_of_week().date().isoformat()
     lines = [f"# {week_start} 本周关注博主更新摘要\n"]
-    for category, items in sorted(by_category.items(), key=lambda kv: -len(kv[1])):
-        lines.append(f"## {category}（{len(items)}）\n")
+    for nickname, items in sorted(by_nickname.items(), key=lambda kv: -len(kv[1])):
+        lines.append(f"## {nickname}（{len(items)}）\n")
         for item in items:
             title = (item["title"] or "").strip() or "(无标题)"
-            lines.append(f"### {item['nickname']} — {title}")
+            lines.append(f"### {title}")
             lines.append(f"[{item['video_url']}]({item['video_url']})\n")
             lines.append(item["summary"])
             lines.append("")
@@ -353,45 +321,21 @@ def _run() -> int:
 
     conn = db.connect()
 
-    # Loaded once here and reused both for seed_bloggers() itself and for active_sec_uids below
-    # — this file was previously parsed twice per run (once inside seed_bloggers(), once again
-    # here) for no reason, since both need the exact same category_map.
-    try:
-        category_map = seed_bloggers.load_category_map(seed_bloggers.DEFAULT_CATEGORIES_FILE)
-    except FileNotFoundError as error:
-        print(f"[接入] 跳过（{error}）", file=sys.stderr)
-        category_map = None
+    excluded_ids = seed_bloggers.load_excluded_ids(seed_bloggers.DEFAULT_EXCLUDE_FILE)
+    active_sec_uids = seed_bloggers.seed_bloggers(
+        conn, cookie_path=cookie_file, excluded_ids=excluded_ids, proxy=proxy,
+    )
+    print(f"[接入] 已同步监控名单 {len(active_sec_uids)} 位博主\n")
 
-    if category_map is not None:
-        seeded, total = seed_bloggers.seed_bloggers(
-            conn, cookie_path=cookie_file, category_map=category_map, proxy=proxy,
-        )
-        print(f"[接入] 已同步监控名单 {seeded}/{total} 位博主\n")
-
-    watched_bloggers = db.list_bloggers(conn)
-    if not watched_bloggers:
-        print(f"watchlist 为空：{seed_bloggers.DEFAULT_CATEGORIES_FILE} 缺失或未命中任何博主，请检查该分类映射文件", file=sys.stderr)
+    if not active_sec_uids:
+        print("watchlist 为空：当前抖音账号没有关注任何未被排除的博主", file=sys.stderr)
         conn.close()
         return 2
 
     cookies = load_cookies(cookie_file)
-    categories_config = load_categories_config(DEFAULT_CATEGORIES_CONFIG_FILE)
-    # "default" is reserved in categories.yaml as summarize_pending()'s fallback focus key, not
-    # a real scannable category, so it's always excluded here — but watchlist_categories.yaml is
-    # a separate, hand-edited file with no such reservation; warn if a real category there
-    # happens to collide with the name, since that group would otherwise stop being scanned
-    # with no error at all.
-    if any(b["category"] == "default" for b in watched_bloggers):
-        print(
-            "警告: watchlist 中存在名为 default 的分类，该名字被 categories.yaml 保留为提炼默认 focus 键，"
-            "扫描阶段会无条件排除该分类下的所有博主 —— 请为该分类改名",
-            file=sys.stderr,
-        )
-    active_categories = [c for c, cfg in categories_config.items() if c != "default" and cfg.get("active", True)]
-    active_sec_uids = set(category_map.keys()) if category_map is not None else None
     total_new = discover_new_videos(
         conn, cookies, proxy=proxy, per_blogger_limit=DEFAULT_PER_BLOGGER_LIMIT, request_delay=DEFAULT_REQUEST_DELAY,
-        active_categories=active_categories, active_sec_uids=active_sec_uids,
+        active_sec_uids=active_sec_uids,
     )
     print(f"共发现 {total_new} 条新视频\n")
 
@@ -421,7 +365,6 @@ def _run() -> int:
     llm_model = summarize.pick_default_model(summarize.DEFAULT_BASE_URL, summarize.DEFAULT_API_KEY)
     summarize_pending(
         conn, output_dir, base_url=summarize.DEFAULT_BASE_URL, api_key=summarize.DEFAULT_API_KEY, model=llm_model,
-        categories_config=categories_config,
     )
 
     # Digest content is DB state (本周全部已提炼视频), not "what this run just summarized" —

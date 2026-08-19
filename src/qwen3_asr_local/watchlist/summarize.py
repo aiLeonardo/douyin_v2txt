@@ -18,8 +18,13 @@ from ..config import LLM_BASE_URL as DEFAULT_BASE_URL
 NON_CHAT_MODEL_HINTS = ("asr", "ocr")
 
 SYSTEM_PROMPT = (
-    "你是一个中文短视频内容提炼助手。输入是一段抖音视频的转写文本（可能带语音识别噪音或口语化表达），"
-    "请提炼成简体中文的结构化要点。只使用转写文本中出现的信息，不要编造、不要逐字复述原文。"
+    "你是一个中文短视频内容提炼助手。输入是一段抖音视频的转写文本（可能带语音识别噪音或口语化表达）。"
+    "先根据转写内容本身判断这条视频属于什么性质（如财经投资、医疗健康、时政新闻、科技工具、营销创业，"
+    "或其他），再据此提炼成简体中文的结构化要点，不要套用固定模板。只使用转写文本中出现的信息，"
+    "不要编造、不要逐字复述原文。若内容涉及具体投资观点/标的/点位，如实转述原话立场，不做你自己的投资"
+    "建议背书；若涉及医学知识点，结尾补充“仅供参考，具体请遵医嘱”；若涉及时政或新闻事实，只转述内容"
+    "本身，不夹带你自己的立场判断；若涉及工具/方法论/案例，突出可复用的具体信息（工具名称、操作步骤、"
+    "数据结果等）。"
 )
 
 
@@ -41,17 +46,13 @@ def summarize_transcript(
     text: str,
     *,
     nickname: str,
-    category: str,
     model: str,
-    category_focus: dict[str, str],
     base_url: str = DEFAULT_BASE_URL,
     api_key: str = DEFAULT_API_KEY,
     timeout: float = 120.0,
 ) -> str:
-    focus = category_focus.get(category) or category_focus["default"]
     user_prompt = (
-        f"博主：{nickname}（分类：{category}）\n"
-        f"提炼要求：{focus}\n"
+        f"博主：{nickname}\n"
         "输出格式：\n"
         "一句话总结：<一句话>\n"
         "要点：\n"

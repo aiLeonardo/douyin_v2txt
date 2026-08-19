@@ -147,25 +147,28 @@ The TXT file is the sole transcription artifact.
 项目是单一入口：**一条命令 `qwen3-asr` 跑完全程**（`watchlist/daily_scan.py`），没有任何
 参数可以跳过某个环节——全流程五个阶段每次都按规则完整跑一遍：
 
-0. **接入**：从 `config/watchlist_categories.yaml`（个人维护的关注博主名单，按分类
-   分组，每条 `{ id, nickname, excluded? }`，YAML 格式，未提交到仓库）把未标记
-   `excluded: true` 的关注博主同步进本机 MySQL `video_digest` 库的 `bloggers` 表——
-   每次运行都会自动重新同步一遍（幂等 upsert，开销很小），不需要单独先手动跑一次。
-1. **扫描**：先按 `config/categories.yaml`（各分类的 `active` 字段，默认为
-   true；文件不存在则整个 run 失败）筛出要扫描的分类，再按 `watchlist_categories.yaml`
-   当前未标记 `excluded: true` 的 sec_uid 二次过滤——即使某博主已被同步进 DB，只要
-   从名单里删掉或标记排除，也会立刻停止扫描（DB 里的历史行不会被删除）——然后对每位
-   博主按最新到最旧翻页 `list_user_videos.iter_user_videos()`，遇到以下任一条件即
-   停止翻页：已入库的视频、发布时间早于本周起点（`db.start_of_week()`）的视频——反正
-   也进不了下面第 4 步按 `published_at` 过滤的摘要范围，翻到这里下载/转写纯属浪费——
-   或达到单博主上限 `DEFAULT_PER_BLOGGER_LIMIT`（20）；新视频写入 `video_digest.videos`
+0. **接入**：把当前抖音账号**实时关注列表**里的所有博主（排除
+   `config/watchlist_exclude.yaml` 里列出的 sec_uid——个人维护的排除名单，每条
+   `{ id, nickname }`，YAML 格式，未提交到仓库）同步进本机 MySQL `video_digest` 库的
+   `bloggers` 表——每次运行都会自动重新同步一遍（幂等 upsert，开销很小），不需要单独
+   先手动跑一次。监控名单不再手工维护：某博主取关后，下一次运行会自动把它排除出扫描
+   范围，不需要去改配置文件；反过来新关注的博主也会在下一次运行自动被纳入监控。这一步
+   还会把当前完整的实时关注列表（不过滤排除名单）整份重写到 `config/watchlist_all.yaml`
+   ——纯人工查阅用，代码自己从不读这个文件，作用是给你在维护 `watchlist_exclude.yaml`
+   时提供一个能查到 sec_uid 的地方。
+1. **扫描**：对上一步返回的每一位当前活跃博主，按最新到最旧翻页
+   `list_user_videos.iter_user_videos()`，遇到以下任一条件即停止翻页：已入库的视频、
+   发布时间早于本周起点（`db.start_of_week()`）的视频——反正也进不了下面第 4 步按
+   `published_at` 过滤的摘要范围，翻到这里下载/转写纯属浪费——或达到单博主上限
+   `DEFAULT_PER_BLOGGER_LIMIT`（20）；新视频写入 `video_digest.videos`
    （`status=discovered`）。
 2. **转写**：对每条 `discovered` 视频复用 `fetch_transcript.process_url()` 下载/转写
    逻辑，产出 `videos/douyin<id>.txt`（`status=transcribed`）。
-3. **提炼**：把转写文本发给本机 OpenAI 兼容大模型服务（`watchlist/summarize.py`，按
-   `config/categories.yaml` 各分类的 `focus` 字段定制提炼重点，未收录的分类落到
-   `default` 键），摘要同时写入数据库列和 `videos/douyin<id>.summary.txt` 文件
-   （`status=summarized`）。
+3. **提炼**：把转写文本发给本机 OpenAI 兼容大模型服务（`watchlist/summarize.py`）——
+   没有预设分类/提炼模板，由大模型自己根据转写内容判断视频性质（财经、医疗、时政、
+   科技工具等）并相应调整提炼重点，涉及投资观点不做背书、涉及医学知识补充"仅供参考"
+   提示、涉及时政只转述不夹带立场，摘要同时写入数据库列和
+   `videos/douyin<id>.summary.txt` 文件（`status=summarized`）。
 4. **推送**：摘要文件范围是"本周（`db.start_of_week()`，周一 0 点起）**发布**的视频"——
    按 `published_at`（抖音真实发布时间，非我方发现时间）判断，不按 `discovered_at`，否则
    博主首次接入监控时翻出来的历史存量视频会被误判成"本周更新"。全部 `status=summarized`
@@ -213,7 +216,7 @@ LLM 提炼模型等其余机器级默认值不开 CLI flag：cookie/输出目录
 固定常量（`DOUYIN_COOKIE_FILE`、`DOUYIN_OUTPUT_DIR`、`DOUYIN_PROXY`，无环境变量覆盖），
 其余落在 `daily_scan.py` 模块常量（`DEFAULT_PER_BLOGGER_LIMIT`、`DEFAULT_REQUEST_DELAY`、
 `DEFAULT_CHUNK_DURATION`）或各自模块自带的 `DEFAULT_*`（如 `transcribe.DEFAULT_MODEL`、
-`summarize.pick_default_model()`、`seed_bloggers.DEFAULT_CATEGORIES_FILE`），
+`summarize.pick_default_model()`、`seed_bloggers.DEFAULT_EXCLUDE_FILE`），
 需要改就直接改常量。
 
 ## 项目结构
@@ -242,21 +245,20 @@ qwen3-asr-local/
 │       └── daily_scan.py              # → qwen3-asr（唯一入口）
 ├── scripts/                           # 开发期工具；reset_daily_scan.sh 仅限人工手动执行
 ├── logs/                              # qwen3-asr 每次运行的日志文件（gitignore）
-├── config/                            # 两份个人 YAML 配置（均 gitignore）：
-│                                       # watchlist_categories.yaml / categories.yaml
+├── config/                            # YAML 配置（gitignore）：watchlist_exclude.yaml（人工维护）/ watchlist_all.yaml（代码生成，人工查阅）
 └── videos/                            # 示例或待转写的媒体文件、监控流水线产物
 ```
 
 - `pyproject.toml` 声明 `mlx-audio`（ASR）、`mlx-vlm`/`paddleocr`/`paddlepaddle`（画面字幕 OCR，见 `.specs/PLAN.md` 与 `subtitle_ocr.py`）、`curl-cffi`（纯 HTTP 模拟浏览器指纹）、`httpx[socks]`（SOCKS 代理支持）、`pymysql`（MySQL）、`pyyaml`（配置文件）、`yt-dlp`（下载）及 Python 版本范围；`[project.scripts]` 只注册唯一入口 `qwen3-asr = "qwen3_asr_local.watchlist.daily_scan:main"`，其余模块都是纯函数，被这一个入口的流水线直接调用，不再各自注册命令。
 - `uv.lock` 固定已解析版本，保障环境可复现。
-- `config.py` 是所有机器级默认值（抖音代理、cookie 路径、MySQL 连接、本地大模型地址、微信推送目标）的唯一来源，纯字面量常量，无环境变量覆盖（单用户本机长期不变，改就直接改这里）；唯一例外是 `ASR_OCR_ENABLED`（OCR 校正开关，默认开启），保留 `os.environ.get()` 读取，因为这是按 shell 会话临时切换的调试开关，不是长期不变的机器级默认值。新增某类默认值时改这里，不要在具体模块里再开一份。个人维护的分类/名单类配置（哪些博主、扫描哪些分类、每个分类怎么提炼）不进 `config.py`，走 `config/` 目录下的 YAML 文件，见下一节。
+- `config.py` 是所有机器级默认值（抖音代理、cookie 路径、MySQL 连接、本地大模型地址、微信推送目标）的唯一来源，纯字面量常量，无环境变量覆盖（单用户本机长期不变，改就直接改这里）；唯一例外是 `ASR_OCR_ENABLED`（OCR 校正开关，默认开启），保留 `os.environ.get()` 读取，因为这是按 shell 会话临时切换的调试开关，不是长期不变的机器级默认值。新增某类默认值时改这里，不要在具体模块里再开一份。个人维护的排除名单不进 `config.py`，走 `config/` 目录下的 YAML 文件，见下一节。
 - `douyin/download.py` 下载单个抖音链接，下载前先探测平台字幕；cookie 读取 `credentials/douyin_cookie.json`（Cookie-Editor 导出格式，唯一保留 JSON 的配置文件——这是浏览器插件定死的导出格式，不是本项目编写的配置）。
 - `asr/transcribe.py` 默认使用 `mlx-community/Qwen3-ASR-1.7B-bf16`；对视频输入默认自动叠加 `subtitle_ocr.py` 的画面字幕校正。
 - `asr/subtitle_ocr.py` 抽取候选帧、调用 PaddleOCR-VL-1.5（`mlx-vlm-server` 后端）并把逐帧识别结果合并为带时间范围的字幕片段；被 `transcribe.py` 的 `transcribe_source()` 调用。
 - `douyin/list_user_videos.py` 纯 HTTP 列出博主主页视频，无需浏览器或签名算法，同样读取 `credentials/douyin_cookie.json`。
 - `douyin/fetch_transcript.py` 的 `process_url()` 复用以上模块的函数，处理单条视频链接的"有字幕直接用 → 无字幕转 ASR"完整流程；被 `watchlist/daily_scan.py` 直接复用。
 - `videos/` 是监控流水线转写/摘要/日报的输出目录。
-- `config/` 存放两份个人 YAML 配置（均 gitignore）：`watchlist_categories.yaml`（按分类分组的关注博主名单，每条 `{ id, nickname, excluded? }`）、`categories.yaml`（每个分类的 `active`——本次是否扫描——与 `focus`——LLM 提炼侧重说明）。
+- `config/` 存放两份 YAML（均 gitignore），读写方向相反：`watchlist_exclude.yaml`（人工维护、代码每次运行读取的排除名单，每条 `{ id, nickname }`）与 `watchlist_all.yaml`（代码每次运行整份重写、只供人工查阅的实时关注列表快照，代码从不读取）。监控名单本身不在这里手工维护，而是每次运行时从抖音账号实时关注列表现取。
 
 ## 本地源码参考
 

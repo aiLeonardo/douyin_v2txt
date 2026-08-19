@@ -73,38 +73,42 @@ plain constants, no env-var override, since this tool only ever runs on the auth
 and these values never actually vary; change one by editing it there. The one exception is
 `ASR_OCR_ENABLED`, a debug toggle meant to be flipped per shell session (`export
 ASR_OCR_ENABLED=false`) rather than by editing the file, so it stays `os.environ.get()`-backed.
-Personal taxonomy data (which bloggers to watch and how to categorize them, which categories to
-actively scan, how to summarize each category) lives in two gitignored YAML files under
-`config/`: `watchlist_categories.yaml` (the watchlist itself, grouped by category — each
-blogger an `{ id, nickname, excluded? }` entry keyed by sec_uid) and `categories.yaml` (per
-category, `active` for stage-1 scan filtering and `focus` for stage-3 summarization) — rather
-than in code or as CLI flags — never a JSON file (the one exception anywhere in the repo is
-`credentials/douyin_cookie.json`, a fixed third-party Cookie-Editor export format, not
-project-authored config).
+Config under `config/` splits into two files with opposite read/write direction —
+never a JSON file (the one exception anywhere in the repo is `credentials/douyin_cookie.json`,
+a fixed third-party Cookie-Editor export format, not project-authored config). `watchlist_exclude.yaml`
+is **runtime input, human-written**: a flat blocklist, each entry an `{ id, nickname }` keyed by
+sec_uid — seed_bloggers.py reads it every run to decide who to skip. `watchlist_all.yaml` is
+**runtime output, human-read-only**: the complete live following list (also `{ id, nickname }`
+per entry, unfiltered), overwritten in full every run by seed_bloggers.py so there's somewhere
+to look up a blogger's sec_uid when deciding what to add to the exclude file — nothing in the
+pipeline ever reads this file back. There is no allowlist/category config: watchlist membership
+itself is derived fresh from the live Douyin following list on every run, not hand-maintained —
+see below.
 
 **The watchlist pipeline** (`watchlist/db.py` + `seed_bloggers.py` + `summarize.py` +
-`wechat_push.py` + `daily_scan.py`) runs five stages in order, always: **seed** refreshes
-MySQL's `video_digest.bloggers` table from `config/watchlist_categories.yaml` via
-`seed_bloggers.seed_bloggers()`, skipping any entry marked `excluded: true`. **scan** finds new
-videos from watched bloggers, narrowed to the categories whose `active` field in
-`config/categories.yaml` is true (defaults to true; missing file fails the run — see below),
-then further filtered against `watchlist_categories.yaml`'s current non-excluded sec_uids
-(`daily_scan.discover_new_videos()`'s `active_sec_uids`) so a blogger removed or excluded there
-stops being scanned even though its `bloggers`/`videos` DB rows are never deleted, paging each
-blogger newest-first and stopping early at whichever comes first: an already-known `aweme_id`,
-a video published before this week's cutoff (`db.start_of_week()` — it could never pass
-`week_digest_entries()`'s `published_at` filter below anyway, so downloading/transcribing it
-would be wasted work), or `DEFAULT_PER_BLOGGER_LIMIT` (20). **transcribe** processes
-each `discovered` video via `fetch_transcript.process_url()`. **summarize** sends each
-`transcribed` video's `.txt` to `summarize.py`'s local-LLM call, using the per-category `focus`
-in `config/categories.yaml` (unknown categories fall back to that file's `default` key).
-`categories.yaml` missing is a hard failure for the whole run (unlike
-`watchlist_categories.yaml`, which degrades gracefully) — it carries both the scan filter and
-the summarize focus text, and a run with no focus config would fail at summarize anyway, so
-failing at load time is more direct. A video whose transcript is empty (no speech detected —
-`transcribe.py` leaves such a segment
-empty rather than inventing content) is skipped outright: `status='error'` instead of
-`'summarized'`, so it's never sent to the LLM and never pushed. The digest/push step that
+`wechat_push.py` + `daily_scan.py`) runs five stages in order, always: **seed** syncs MySQL's
+`video_digest.bloggers` table to the live following list via `seed_bloggers.seed_bloggers()` —
+every currently-followed account is upserted except sec_uids listed in
+`config/watchlist_exclude.yaml`; the function returns that run's active `sec_uid` set, and also
+overwrites `config/watchlist_all.yaml` with the full unfiltered live list as a side effect (see
+above). Because membership is recomputed from the live list instead of read from a
+hand-maintained allowlist, an account unfollowed in the Douyin app (or newly added to the
+exclude file) simply isn't in that returned set and stops being scanned starting the very next
+run — no manual edit needed; its `bloggers`/`videos` DB rows from earlier runs are left in place
+(never deleted). **scan** pages
+each of that run's active bloggers newest-first via `list_user_videos.iter_user_videos()`
+(`daily_scan.discover_new_videos()`), stopping early at whichever comes first: an already-known
+`aweme_id`, a video published before this week's cutoff (`db.start_of_week()` — it could never
+pass `week_digest_entries()`'s `published_at` filter below anyway, so downloading/transcribing
+it would be wasted work), or `DEFAULT_PER_BLOGGER_LIMIT` (20). **transcribe** processes each
+`discovered` video via `fetch_transcript.process_url()`. **summarize** sends each `transcribed`
+video's `.txt` to `summarize.py`'s local-LLM call — there is no per-category focus config; the
+LLM itself judges the transcript's content nature (finance, medical, current affairs, tools,
+etc.) and adapts what it extracts accordingly, per the domain-specific guidance folded into
+`summarize.SYSTEM_PROMPT` (e.g. a medical disclaimer, no investment-advice endorsement, no
+personal political stance). A video whose transcript is empty (no speech detected — `transcribe.py`
+leaves such a segment empty rather than inventing content) is skipped outright: `status='error'`
+instead of `'summarized'`, so it's never sent to the LLM and never pushed. The digest/push step that
 follows is scope-decoupled from whichever run did the summarizing:
 `daily_scan.week_digest_entries()` queries every `status='summarized'` video whose Douyin
 publish date (`published_at`, Unix seconds — not when it was discovered/summarized, so a
