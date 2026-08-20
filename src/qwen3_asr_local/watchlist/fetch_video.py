@@ -47,7 +47,7 @@ import yt_dlp
 from ..asr import transcribe
 from ..config import ASR_OCR_ENABLED, DOUYIN_COOKIE_FILE, DOUYIN_OUTPUT_DIR, PROJECT_DIR
 from ..douyin.download import ensure_cookie_file, yt_dlp_cookie_file
-from . import daily_scan, db, summarize, wechat_push
+from . import daily_scan, db, summarize
 
 DEFAULT_TARGETS_FILE = PROJECT_DIR / "config" / "backfill_videos.yaml"
 
@@ -100,26 +100,38 @@ def _run() -> int:
     conn = db.connect()
 
     processed_aweme_ids: list[str] = []
+    seen_aweme_ids: set[str] = set()
     for url in targets:
         try:
-            resolved = resolve_video(url, cookie_file)
-        except Exception as error:
-            print(f"[{url}] error: 解析视频信息失败: {error}", file=sys.stderr)
-            continue
-        if not resolved["sec_uid"] or not resolved["nickname"]:
-            print(f"[{url}] error: 未能解析作者信息（sec_uid/nickname），跳过", file=sys.stderr)
-            continue
-        db.upsert_blogger(
-            conn, sec_uid=resolved["sec_uid"], nickname=resolved["nickname"], unique_id=resolved["unique_id"],
-        )
-        db.insert_discovered_video(
-            conn,
-            aweme_id=resolved["aweme_id"], sec_uid=resolved["sec_uid"], nickname=resolved["nickname"],
-            title=resolved["title"], published_at=resolved["published_at"], video_url=resolved["video_url"],
-        )
-        processed_aweme_ids.append(resolved["aweme_id"])
-        print(f"[{resolved['nickname']}] {resolved['aweme_id']} 已登记")
-        time.sleep(daily_scan.DEFAULT_REQUEST_DELAY)
+            try:
+                resolved = resolve_video(url, cookie_file)
+            except Exception as error:
+                print(f"[{url}] error: 解析视频信息失败: {error}", file=sys.stderr)
+                continue
+            if not resolved["sec_uid"] or not resolved["nickname"]:
+                print(f"[{url}] error: 未能解析作者信息（sec_uid/nickname），跳过", file=sys.stderr)
+                continue
+            aweme_id = resolved["aweme_id"]
+            if aweme_id in seen_aweme_ids:
+                # config/backfill_videos.yaml 里指向同一视频的重复/别名短链——已处理过，
+                # 跳过以免它在下面的推送阶段被重复发送到微信。
+                print(f"[{aweme_id}] 跳过：本次运行中已处理过（配置存在重复链接）")
+                continue
+            seen_aweme_ids.add(aweme_id)
+            db.upsert_blogger(
+                conn, sec_uid=resolved["sec_uid"], nickname=resolved["nickname"], unique_id=resolved["unique_id"],
+            )
+            db.insert_discovered_video(
+                conn,
+                aweme_id=aweme_id, sec_uid=resolved["sec_uid"], nickname=resolved["nickname"],
+                title=resolved["title"], published_at=resolved["published_at"], video_url=resolved["video_url"],
+            )
+            processed_aweme_ids.append(aweme_id)
+            print(f"[{resolved['nickname']}] {aweme_id} 已登记")
+        finally:
+            # resolve_video() 里的 yt-dlp 元数据调用已经打过一次网络请求——无论后续解析
+            # 成功、失败还是重复跳过，都用 finally 保证限速间隔不被上面任一 continue 跳过。
+            time.sleep(daily_scan.DEFAULT_REQUEST_DELAY)
     print(f"\n共处理 {len(processed_aweme_ids)} 条视频链接\n")
 
     if not processed_aweme_ids:
@@ -177,14 +189,7 @@ def _run() -> int:
     pending = [entry for entry in all_entries if not entry["pushed"]]
     if digest_path:
         print(f"补录摘要（共 {len(all_entries)} 条，待推送 {len(pending)} 条）→ {digest_path}")
-    for entry in pending:
-        aweme_id = entry["aweme_id"]
-        sent, total_batches = wechat_push.push_video(entry, already_sent=entry["pushed_batches"])
-        if sent > entry["pushed_batches"]:
-            db.update_pushed_batches(conn, aweme_id, sent)
-        if sent >= total_batches:
-            db.mark_pushed(conn, aweme_id)
-            print(f"  {aweme_id} 已推送到微信")
+    daily_scan.push_pending(conn, pending)
 
     conn.close()
     return 0

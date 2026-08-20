@@ -47,7 +47,7 @@ from ..douyin import list_user_videos
 from ..douyin.cookies import load_cookies
 from ..douyin.download import ensure_cookie_file
 from ..asr import transcribe
-from . import daily_scan, db, summarize, wechat_push
+from . import daily_scan, db, summarize
 
 DEFAULT_TARGETS_FILE = PROJECT_DIR / "config" / "backfill_bloggers.yaml"
 
@@ -73,7 +73,13 @@ def discover_all_videos(
     insert_discovered_video()'s INSERT IGNORE for idempotency instead. Returns the nickname/
     unique_id resolved for this blogger (the fallback values if the blogger's already watched,
     else parsed from the first aweme's own `author` field) and how many videos were newly
-    inserted this run."""
+    inserted this run.
+
+    For a brand-new blogger (no fallback_nickname), upsert_blogger() is called the moment the
+    nickname is resolved from the first aweme — before that aweme's own insert_discovered_video()
+    call — since videos.sec_uid has a FK to bloggers(sec_uid) and insert_discovered_video() uses
+    INSERT IGNORE, which silently drops (rather than errors on) a row violating that FK if the
+    bloggers row doesn't exist yet."""
     nickname = fallback_nickname
     unique_id = fallback_unique_id
     new_count = 0
@@ -85,6 +91,7 @@ def discover_all_videos(
             author = aweme.get("author") or {}
             nickname = author.get("nickname") or sec_uid
             unique_id = author.get("unique_id") or author.get("short_id") or unique_id
+            db.upsert_blogger(conn, sec_uid=sec_uid, nickname=nickname, unique_id=unique_id)
         db.insert_discovered_video(
             conn,
             aweme_id=aweme_id,
@@ -114,26 +121,37 @@ def _run() -> int:
     cookies = load_cookies(cookie_file)
 
     processed_sec_uids: list[str] = []
+    seen_sec_uids: set[str] = set()
     for url in targets:
         sec_uid = list_user_videos.extract_sec_user_id(url)
+        if sec_uid in seen_sec_uids:
+            # config/backfill_bloggers.yaml 里同一博主的重复/别名链接——已在本轮处理过，
+            # 跳过以免其已 summarized 的视频在下面的推送阶段被重复发送到微信。
+            print(f"[{sec_uid}] 跳过：本次运行中已处理过（配置存在重复链接）")
+            continue
+        seen_sec_uids.add(sec_uid)
         existing = db.get_blogger(conn, sec_uid)
         try:
-            nickname, unique_id, new_count = discover_all_videos(
-                conn, cookies, sec_uid, proxy=proxy, request_delay=daily_scan.DEFAULT_REQUEST_DELAY,
-                fallback_nickname=existing["nickname"] if existing else None,
-                fallback_unique_id=existing["unique_id"] if existing else None,
-            )
-        except Exception as error:
-            print(f"[{sec_uid}] error: 拉取视频列表失败: {error}", file=sys.stderr)
-            continue
-        if nickname is None:
-            print(f"[{sec_uid}] error: 该博主没有任何可见视频，无法解析昵称，跳过", file=sys.stderr)
-            continue
-        db.upsert_blogger(conn, sec_uid=sec_uid, nickname=nickname, unique_id=unique_id)
-        db.mark_scanned(conn, sec_uid)
-        processed_sec_uids.append(sec_uid)
-        print(f"[{nickname}] 全历史扫描完成，新发现 {new_count} 条")
-        time.sleep(daily_scan.DEFAULT_REQUEST_DELAY)
+            try:
+                nickname, unique_id, new_count = discover_all_videos(
+                    conn, cookies, sec_uid, proxy=proxy, request_delay=daily_scan.DEFAULT_REQUEST_DELAY,
+                    fallback_nickname=existing["nickname"] if existing else None,
+                    fallback_unique_id=existing["unique_id"] if existing else None,
+                )
+            except Exception as error:
+                print(f"[{sec_uid}] error: 拉取视频列表失败: {error}", file=sys.stderr)
+                continue
+            if nickname is None:
+                print(f"[{sec_uid}] error: 该博主没有任何可见视频，无法解析昵称，跳过", file=sys.stderr)
+                continue
+            db.upsert_blogger(conn, sec_uid=sec_uid, nickname=nickname, unique_id=unique_id)
+            db.mark_scanned(conn, sec_uid)
+            processed_sec_uids.append(sec_uid)
+            print(f"[{nickname}] 全历史扫描完成，新发现 {new_count} 条")
+        finally:
+            # 无论本次拉取成功、失败还是无可见视频，discover_all_videos() 都已经对 Douyin
+            # 发起过网络请求——用 finally 保证限速间隔不会被上面任一 continue 路径跳过。
+            time.sleep(daily_scan.DEFAULT_REQUEST_DELAY)
     print(f"\n共处理 {len(processed_sec_uids)} 位博主\n")
 
     if not processed_sec_uids:
@@ -190,14 +208,7 @@ def _run() -> int:
     pending = [entry for entry in all_entries if not entry["pushed"]]
     if digest_path:
         print(f"补录摘要（共 {len(all_entries)} 条，待推送 {len(pending)} 条）→ {digest_path}")
-    for entry in pending:
-        aweme_id = entry["aweme_id"]
-        sent, total_batches = wechat_push.push_video(entry, already_sent=entry["pushed_batches"])
-        if sent > entry["pushed_batches"]:
-            db.update_pushed_batches(conn, aweme_id, sent)
-        if sent >= total_batches:
-            db.mark_pushed(conn, aweme_id)
-            print(f"  {aweme_id} 已推送到微信")
+    daily_scan.push_pending(conn, pending)
 
     conn.close()
     return 0

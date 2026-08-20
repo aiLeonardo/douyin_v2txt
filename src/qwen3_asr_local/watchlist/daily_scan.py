@@ -85,11 +85,16 @@ LOG_DIR = PROJECT_DIR / "logs"
 
 
 class _TimestampedWriter:
-    """Prefixes every line written to the wrapped stream with a timestamp — the log file
-    records when each stage/video actually happened, not just run start/end."""
+    """Prefixes every line written to the log file with a timestamp — the log file records when
+    each stage/video actually happened, not just run start/end — and also echoes the raw data
+    unprefixed to the original stream. `qwen3-asr` is always launched via start.sh's background
+    wrapper (stdout swallowed there, so the echo is a no-op for it), but `qwen3-asr-backfill`/
+    `qwen3-asr-video` have no such wrapper and are documented for direct foreground use, so
+    terminal output can't be dropped unconditionally."""
 
-    def __init__(self, stream: Any) -> None:
-        self._stream = stream
+    def __init__(self, echo_stream: Any, log_stream: Any) -> None:
+        self._echo_stream = echo_stream
+        self._log_stream = log_stream
         self._at_line_start = True
 
     def write(self, data: str) -> int:
@@ -101,24 +106,26 @@ class _TimestampedWriter:
                 chunks.append(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] ")
             chunks.append(line)
             self._at_line_start = line.endswith("\n")
-        self._stream.write("".join(chunks))
+        self._log_stream.write("".join(chunks))
+        self._echo_stream.write(data)
         return len(data)
 
     def flush(self) -> None:
-        self._stream.flush()
+        self._log_stream.flush()
+        self._echo_stream.flush()
 
 
 def _start_run_log(prefix: str = "scan") -> tuple[Path, Any, Any]:
-    """Redirect stdout/stderr to a timestamped file under logs/ — nothing is echoed to the
-    terminal, since start.sh always launches this in the background and the log file is the
-    sole record of a run. `prefix` distinguishes which entry point produced a given log file
-    (e.g. "backfill" for fetch_blogger.py's long-running full-history runs)."""
+    """Redirect stdout/stderr to a timestamped file under logs/ (also still echoed to the
+    original stream — see _TimestampedWriter). `prefix` distinguishes which entry point
+    produced a given log file (e.g. "backfill" for fetch_blogger.py's long-running
+    full-history runs)."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.log"
     log_file = log_path.open("a", encoding="utf-8", buffering=1)
     original_stdout, original_stderr = sys.stdout, sys.stderr
-    sys.stdout = _TimestampedWriter(log_file)
-    sys.stderr = _TimestampedWriter(log_file)
+    sys.stdout = _TimestampedWriter(original_stdout, log_file)
+    sys.stderr = _TimestampedWriter(original_stderr, log_file)
     return log_path, original_stdout, original_stderr
 
 
@@ -338,6 +345,21 @@ def write_digest(
     return digest_path
 
 
+def push_pending(conn, pending: list[dict[str, Any]]) -> None:
+    """Push each still-unconfirmed entry to WeChat and record its batch progress — shared by
+    daily_scan.py, fetch_blogger.py, and fetch_video.py so the batch-resume bookkeeping (never
+    resend a batch a previous run already confirmed delivered) has one implementation instead
+    of three copies that could silently drift apart."""
+    for entry in pending:
+        aweme_id = entry["aweme_id"]
+        sent, total_batches = wechat_push.push_video(entry, already_sent=entry["pushed_batches"])
+        if sent > entry["pushed_batches"]:
+            db.update_pushed_batches(conn, aweme_id, sent)
+        if sent >= total_batches:
+            db.mark_pushed(conn, aweme_id)
+            print(f"  {aweme_id} 已推送到微信")
+
+
 def _run() -> int:
     cookie_file = ensure_cookie_file(DOUYIN_COOKIE_FILE.expanduser().resolve())
     output_dir = DOUYIN_OUTPUT_DIR.expanduser().resolve()
@@ -352,17 +374,19 @@ def _run() -> int:
     )
     print(f"[接入] 已同步监控名单 {len(active_sec_uids)} 位博主\n")
 
-    if not active_sec_uids:
-        print("watchlist 为空：当前抖音账号没有关注任何未被排除的博主", file=sys.stderr)
-        conn.close()
-        return 2
-
     cookies = load_cookies(cookie_file)
-    total_new = discover_new_videos(
-        conn, cookies, proxy=proxy, per_blogger_limit=DEFAULT_PER_BLOGGER_LIMIT, request_delay=DEFAULT_REQUEST_DELAY,
-        active_sec_uids=active_sec_uids,
-    )
-    print(f"共发现 {total_new} 条新视频\n")
+    if active_sec_uids:
+        total_new = discover_new_videos(
+            conn, cookies, proxy=proxy, per_blogger_limit=DEFAULT_PER_BLOGGER_LIMIT, request_delay=DEFAULT_REQUEST_DELAY,
+            active_sec_uids=active_sec_uids,
+        )
+        print(f"共发现 {total_new} 条新视频\n")
+    else:
+        # 关注列表本次拉取为空（可能是接口瞬时异常，也可能账号确实没有关注任何未被排除的
+        # 博主）——只跳过本阶段的"发现新视频"，不中止整个运行：已积压在 discovered/
+        # transcribed/summarized 状态的视频仍需继续走完转写/提炼/推送，不能因为这次没拉到
+        # 关注列表就把它们也一并搁置。
+        print("[扫描] 本次未取得有效关注列表，跳过发现新视频阶段，仅处理已有积压\n", file=sys.stderr)
 
     loaded_model: list[Any] = [None]
 
@@ -404,14 +428,7 @@ def _run() -> int:
     pending = [entry for entry in entries if not entry["pushed"]]
     if digest_path:
         print(f"\n本周摘要（共 {len(entries)} 条，待推送 {len(pending)} 条）→ {digest_path}")
-        for entry in pending:
-            aweme_id = entry["aweme_id"]
-            sent, total_batches = wechat_push.push_video(entry, already_sent=entry["pushed_batches"])
-            if sent > entry["pushed_batches"]:
-                db.update_pushed_batches(conn, aweme_id, sent)
-            if sent >= total_batches:
-                db.mark_pushed(conn, aweme_id)
-                print(f"  {aweme_id} 已推送到微信")
+        push_pending(conn, pending)
 
     conn.close()
     return 0

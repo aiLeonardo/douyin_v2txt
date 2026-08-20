@@ -38,14 +38,18 @@ new data overturning that.
 
 ## Architecture
 
-Real installable package (`src/` layout), single console-script entry point in
-`pyproject.toml`'s `[project.scripts]`: `qwen3-asr = "qwen3_asr_local.watchlist.daily_scan:main"`.
-Every other module exposes plain functions with no CLI of their own — imported and called
-directly by `daily_scan.py`'s pipeline, not run standalone. `qwen3-asr` takes **no arguments at
-all besides `--help`** — every run always executes the full pipeline in order, no stage-skip or
-count-limit flags (there used to be several; they were removed because each stage's own query
-already only touches videos still in the state it handles, so a failed run resumes at the right
-point on its own next time without needing to be told what to skip).
+Real installable package (`src/` layout), three console-script entry points in `pyproject.toml`'s
+`[project.scripts]`: `qwen3-asr` (`watchlist.daily_scan:main`, the daily incremental run over
+currently-watched bloggers), `qwen3-asr-backfill` (`watchlist.fetch_blogger:main`, one watched
+blogger's entire history), and `qwen3-asr-video` (`watchlist.fetch_video:main`, an ad-hoc single
+video from any uploader). All three reuse `daily_scan.py`'s stage functions
+(`transcribe_pending`/`summarize_pending`/`push_pending`) rather than reimplementing them — every
+other module exposes plain functions with no CLI of their own. Each entry point takes **no
+arguments at all besides `--help`** — every run always executes its full pipeline in order, no
+stage-skip or count-limit flags (there used to be several on `qwen3-asr`; they were removed
+because each stage's own query already only touches videos still in the state it handles, so a
+failed run resumes at the right point on its own next time without needing to be told what to
+skip).
 
 ```
 src/qwen3_asr_local/
@@ -64,7 +68,9 @@ src/qwen3_asr_local/
     ├── seed_bloggers.py     # watchlist refresh, called by daily_scan.py
     ├── summarize.py         # local-LLM transcript summarization
     ├── wechat_push.py       # per-video full-content push via gowechat_bot's goapi
-    └── daily_scan.py        # `qwen3-asr` — the single entry point
+    ├── daily_scan.py        # `qwen3-asr` — weekly incremental entry point + shared pipeline stages
+    ├── fetch_blogger.py     # `qwen3-asr-backfill` — one watchlisted blogger's entire history
+    └── fetch_video.py       # `qwen3-asr-video` — ad-hoc single video, any uploader
 ```
 
 `src/qwen3_asr_local/config.py` is the single source for every machine-level default (Douyin

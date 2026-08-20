@@ -97,7 +97,25 @@ def _ensure_column(cur, table: str, column: str, ddl: str) -> None:
         cur.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
 
 
+def _drop_column_if_exists(cur, table: str, column: str) -> None:
+    # Mirrors _ensure_column()'s existence check but for the opposite direction — dropping a
+    # column a pre-existing table still has from an earlier schema (e.g. bloggers.category,
+    # removed when watchlist membership became fully live-list-derived instead of
+    # category-scoped). A fresh CREATE TABLE never has it, so this only ever fires against a
+    # deployment's already-populated table.
+    cur.execute(
+        """
+        SELECT COUNT(*) AS c FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s
+        """,
+        (table, column),
+    )
+    if cur.fetchone()["c"] > 0:
+        cur.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+
+
 def _ensure_schema_migrations(cur) -> None:
+    _drop_column_if_exists(cur, "bloggers", "category")
     _ensure_column(cur, "videos", "nickname", "nickname VARCHAR(255) AFTER sec_uid")
     _ensure_column(cur, "videos", "summary_path", "summary_path VARCHAR(500) AFTER summary")
     _ensure_column(cur, "videos", "pushed_at", "pushed_at DATETIME AFTER summarized_at")
