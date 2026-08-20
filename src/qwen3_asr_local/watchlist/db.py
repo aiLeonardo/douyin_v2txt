@@ -172,6 +172,12 @@ def video_known(conn, aweme_id: str) -> bool:
         return cur.fetchone() is not None
 
 
+def get_video(conn, aweme_id: str) -> dict[str, Any] | None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM videos WHERE aweme_id=%s", (aweme_id,))
+        return cur.fetchone()
+
+
 def insert_discovered_video(conn, *, aweme_id: str, sec_uid: str, nickname: str, title: str | None, published_at: str | None, video_url: str) -> None:
     with conn.cursor() as cur:
         cur.execute(
