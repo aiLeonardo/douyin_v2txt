@@ -5,13 +5,13 @@ A second entry point alongside `qwen3-asr` (daily_scan.py), for a different job:
 only ever surfaces *this week's* new videos from *currently-followed* bloggers (see its own
 docstring) — a blogger's entire back-catalog, and any blogger not currently followed, is never
 touched by it. This entry point does the opposite: given a hand-maintained list of blogger
-profile links in config/backfill_bloggers.md, it walks each blogger's *entire* video history
+profile links in config/backfill_bloggers.yaml, it walks each blogger's *entire* video history
 (no per-blogger count limit, no "published this week" cutoff) through the same
 transcribe -> summarize -> push pipeline daily_scan.py uses, reusing its stage functions
 directly rather than reimplementing them.
 
-Config-file driven, no CLI flags (same convention as `qwen3-asr`): config/backfill_bloggers.md
-holds one Douyin profile URL per line (human-maintained, no nickname needed — nickname is
+Config-file driven, no CLI flags (same convention as `qwen3-asr`): config/backfill_bloggers.yaml
+is a flat YAML list of Douyin profile URLs (human-maintained, no nickname needed — nickname is
 resolved automatically, either reused from the bloggers table if the blogger is already
 watched, or parsed from the video-list API's own author field for a brand-new blogger).
 
@@ -33,13 +33,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 import time
 import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from ..config import ASR_OCR_ENABLED, DOUYIN_COOKIE_FILE, DOUYIN_OUTPUT_DIR, DOUYIN_PROXY, PROJECT_DIR
 from ..douyin import list_user_videos
@@ -48,22 +49,19 @@ from ..douyin.download import ensure_cookie_file
 from ..asr import transcribe
 from . import daily_scan, db, summarize, wechat_push
 
-DEFAULT_TARGETS_FILE = PROJECT_DIR / "config" / "backfill_bloggers.md"
+DEFAULT_TARGETS_FILE = PROJECT_DIR / "config" / "backfill_bloggers.yaml"
 
 
 def load_backfill_targets(path: Path) -> list[str]:
-    """Extract one Douyin profile URL per non-comment line from a human-maintained Markdown
-    list. A missing file means no targets rather than a hard failure — this file is optional
-    input, same as seed_bloggers.load_excluded_ids() treats a missing exclude file."""
+    """Load the flat list of Douyin profile URLs from backfill_bloggers.yaml. A missing file
+    means no targets rather than a hard failure — this file is optional input, same as
+    seed_bloggers.load_excluded_ids() treats a missing exclude file."""
     if not path.exists():
         return []
-    urls: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        urls.extend(re.findall(r"https?://\S+", stripped))
-    return urls
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or []
+    if not isinstance(raw, list):
+        raise ValueError(f"{path} 顶层必须是链接列表，实际为 {type(raw).__name__}")
+    return [str(item) for item in raw if item]
 
 
 def discover_all_videos(
@@ -206,7 +204,7 @@ def _run() -> int:
 
 
 def main() -> int:
-    # 与 qwen3-asr 同样的约定：不接受任何参数，博主名单固定从 config/backfill_bloggers.md
+    # 与 qwen3-asr 同样的约定：不接受任何参数，博主名单固定从 config/backfill_bloggers.yaml
     # 读取（人工维护），--help 之外传任何参数都会被 argparse 拒绝。
     argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     log_path, original_stdout, original_stderr = daily_scan._start_run_log(prefix="backfill")
