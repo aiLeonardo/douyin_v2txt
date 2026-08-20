@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 qwen3-asr = "qwen3_asr_local.watchlist.daily_scan:main"
+qwen3-asr-backfill = "qwen3_asr_local.watchlist.fetch_blogger:main"
 
 [build-system]
 requires = ["hatchling"]

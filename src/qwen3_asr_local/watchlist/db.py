@@ -154,6 +154,12 @@ def list_bloggers(conn) -> list[dict[str, Any]]:
         return cur.fetchall()
 
 
+def get_blogger(conn, sec_uid: str) -> dict[str, Any] | None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM bloggers WHERE sec_uid=%s", (sec_uid,))
+        return cur.fetchone()
+
+
 def mark_scanned(conn, sec_uid: str) -> None:
     with conn.cursor() as cur:
         cur.execute("UPDATE bloggers SET last_scanned_at=%s WHERE sec_uid=%s", (now_dt(), sec_uid))
@@ -217,6 +223,19 @@ def videos_summarized_since(conn, since: datetime) -> list[dict[str, Any]]:
         cur.execute(
             "SELECT * FROM videos WHERE status='summarized' AND discovered_at >= %s ORDER BY discovered_at",
             (since,),
+        )
+        return cur.fetchall()
+
+
+def videos_summarized_for_blogger(conn, sec_uid: str) -> list[dict[str, Any]]:
+    """Every summarized video for one blogger, any publish date, pushed or not — the
+    backfill entry point's push scope. Unlike videos_summarized_since(), this is not scoped to
+    "this week": a full-history backfill run needs to push videos published long ago too, which
+    week_digest_entries()'s published_at filter would otherwise always exclude."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT * FROM videos WHERE status='summarized' AND sec_uid=%s ORDER BY discovered_at",
+            (sec_uid,),
         )
         return cur.fetchall()
 

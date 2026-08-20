@@ -108,12 +108,13 @@ class _TimestampedWriter:
         self._stream.flush()
 
 
-def _start_run_log() -> tuple[Path, Any, Any]:
+def _start_run_log(prefix: str = "scan") -> tuple[Path, Any, Any]:
     """Redirect stdout/stderr to a timestamped file under logs/ — nothing is echoed to the
     terminal, since start.sh always launches this in the background and the log file is the
-    sole record of a run."""
+    sole record of a run. `prefix` distinguishes which entry point produced a given log file
+    (e.g. "backfill" for fetch_blogger.py's long-running full-history runs)."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = LOG_DIR / f"scan_{datetime.now():%Y%m%d_%H%M%S}.log"
+    log_path = LOG_DIR / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.log"
     log_file = log_path.open("a", encoding="utf-8", buffering=1)
     original_stdout, original_stderr = sys.stdout, sys.stderr
     sys.stdout = _TimestampedWriter(log_file)
@@ -152,12 +153,21 @@ def discover_new_videos(
                 aweme_id = aweme.get("aweme_id")
                 if not aweme_id:
                     continue
+                # 置顶("is_top")视频不遵循新→旧排序，会出现在列表最前但发布时间很旧——
+                # 遇到置顶项时只跳过它本身，不能据此提前 break，否则会把它后面真正
+                # 按时间倒序排列的新视频整批漏扫（真实撞见：某博主两条老置顶视频挡在
+                # 列表最前，导致其本周新发的视频从未被发现）。
+                is_top = bool(aweme.get("is_top"))
                 if db.video_known(conn, aweme_id):
+                    if is_top:
+                        continue
                     # newest-first pagination: everything older than a known video is
                     # already known too, no need to keep paging this blogger.
                     break
                 create_time = aweme.get("create_time")
                 if create_time is not None and create_time < week_cutoff_ts:
+                    if is_top:
+                        continue
                     # newest-first pagination: everything older than this week's cutoff
                     # is also older, and can never make it into week_digest_entries()'s
                     # published_at filter — stop here instead of downloading/transcribing
@@ -292,18 +302,27 @@ def week_digest_entries(conn) -> list[dict[str, Any]]:
     return entries
 
 
-def write_digest(entries: list[dict[str, Any]], output_dir: Path) -> Path | None:
-    """One file per calendar week (named by its Monday), rewritten in full on every run so
-    it always reflects the week's current complete state — not a per-day snapshot that goes
-    stale the moment something changes later in the same week."""
+def write_digest(
+    entries: list[dict[str, Any]], output_dir: Path, *,
+    title: str | None = None, filename_stem: str | None = None,
+) -> Path | None:
+    """One file per calendar week (named by its Monday) by default, rewritten in full on every
+    run so it always reflects the week's current complete state — not a per-day snapshot that
+    goes stale the moment something changes later in the same week. `title`/`filename_stem`
+    let a caller outside the weekly cadence (fetch_blogger.py's full-history backfill, whose
+    entries aren't scoped to "this week" at all) write a separate, appropriately-named file
+    instead of this week's digest."""
     if not entries:
         return None
     by_nickname: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
         by_nickname.setdefault(entry["nickname"], []).append(entry)
 
-    week_start = db.start_of_week().date().isoformat()
-    lines = [f"# {week_start} 本周关注博主更新摘要\n"]
+    if title is None or filename_stem is None:
+        week_start = db.start_of_week().date().isoformat()
+        title = title or f"{week_start} 本周关注博主更新摘要"
+        filename_stem = filename_stem or week_start
+    lines = [f"# {title}\n"]
     for nickname, items in sorted(by_nickname.items(), key=lambda kv: -len(kv[1])):
         lines.append(f"## {nickname}（{len(items)}）\n")
         for item in items:
@@ -314,7 +333,7 @@ def write_digest(entries: list[dict[str, Any]], output_dir: Path) -> Path | None
             lines.append("")
     digest_dir = output_dir / "digest"
     digest_dir.mkdir(parents=True, exist_ok=True)
-    digest_path = digest_dir / f"{week_start}.md"
+    digest_path = digest_dir / f"{filename_stem}.md"
     digest_path.write_text("\n".join(lines), encoding="utf-8")
     return digest_path
 

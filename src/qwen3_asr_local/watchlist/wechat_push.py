@@ -23,6 +23,7 @@ confirmed count — so a video whose 3-message push fails on batch 2 doesn't get
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import httpx
@@ -30,6 +31,12 @@ import httpx
 from ..config import WECHAT_ACCOUNT, WECHAT_PUSH_URL, WECHAT_TO
 
 MAX_MESSAGE_CHARS = 2000
+
+# 微信服务端会对同一会话的连续发送做限流：连发几条后就会返回
+# `prepare failed`（ret=-2 errcode=0），且这个限流一旦触发就会连锁拖垮同一轮
+# 剩余的全部推送（gowechat_bot 对此没有重试/退避）。用固定间隔把发送节流下来，
+# 而不是一次性把所有消息打过去。
+MESSAGE_SEND_DELAY = 20.0
 
 
 def _pack_lines_into_batches(header: str, lines: list[str]) -> list[str]:
@@ -99,7 +106,9 @@ def push_video(entry: dict[str, Any], *, already_sent: int = 0) -> tuple[int, in
     batches = build_video_message_batches(entry)
     sent = already_sent
     for message in batches[already_sent:]:
-        if not _send_message(message):
+        ok = _send_message(message)
+        time.sleep(MESSAGE_SEND_DELAY)
+        if not ok:
             break
         sent += 1
     return sent, len(batches)
